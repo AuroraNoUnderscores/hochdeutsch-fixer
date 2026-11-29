@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="de-CH">
+<meta charset="utf-8">
+<title>Across inline elements</title>
+<style>nav a { margin-right: 1em } .blockish { display: block }</style>
+<body>
+<p id="a">Die <a href="#">Offerte</a> ist verbindlich und gilt bis Ende Monat.</p>
+<p id="b">Der <b>Entscheid</b> fällt morgen, und er ist endgültig.</p>
+<p id="c">Wir fahren mit dem <a href="#">Velo</a> auf das <span>Trottoir</span> beim Bahnhof.</p>
+<p id="d">Am Samstag fahren wir mit dem Tram <a href="#">nach Bern</a>, weil es dort schöner ist.</p>
+<p id="e">Das Velo<sup>1</sup> steht seit gestern beim Bahnhof.</p>
+<p id="f">In der Schweiz sagt man <em>Velo</em> und nicht Fahrrad.</p>
+<p id="g">Die <code>Offerte</code> steht im Code und bleibt, wie sie ist.</p>
+<p id="h">Für <span class="blockish">Velo</span> fahren gilt eine Regel.</p>
+<nav id="i"><a href="#">Startseite</a><a href="#">Velo</a><a href="#">Kontakt</a></nav>
+<p id="j">Ein <a href="#">Velo</a><a href="#">weg</a> führt am Spital vorbei.</p>
+<p id="k">Die <a href="#">Offerte</a><br>ist verbindlich.</p>
+<p id="l">Grüezi, das Velo steht auf dem Trottoir.</p>
+<p id="n">Weitere Informationen finden Sie in der <a href="#">Offerte</a>.</p>
+<p id="o">Im <a href="#">Spital</a>, im <a href="#">Estrich</a> und auf dem <a href="#">Trottoir</a> ist es ruhig.</p>
+<p id="m">Wir zügeln am Samstag <a href="#">nach Bern</a>, weil es dort schöner ist.</p>
+<pre id="result" style="margin-top:1em"></pre>
+
+<script>
+  // The real content script with the extension API stubbed: sentences through
+  // links and bold words are converted as one, and each element keeps its own
+  // part of the text. The model is stubbed too: it moves "zügeln"'s particle
+  // to the clause end (as the real one does, dev/changes.html) and leaves
+  // every other choice to the rules.
+  const listeners = [], messages = [];
+  let settings = { mode: 'neutral', llm: true, highlight: true };
+  const rank = jobs => jobs.map(j => (j.opts?.[0]?.startsWith('zügeln') ? j.opts.length - 1 : null));
+  window.__set = s => { settings = { ...settings, ...s }; listeners.forEach(fn => fn()); };
+  window.browser = {
+    storage: { local: { get: async () => settings, set: async () => {} }, onChanged: { addListener: fn => listeners.push(fn) } },
+    runtime: { onMessage: { addListener: fn => messages.push(fn) }, sendMessage: async msg => (msg?.type === 'rank' ? rank(msg.jobs) : null) },
+  };
+  window.__before = Object.fromEntries([...document.querySelectorAll('body > [id]')].map(e => [e.id, e.innerHTML]));
+</script>
+<script src="../dictionary.js"></script>
+<script src="../morph.js"></script>
+<script src="../coverage.js"></script>
+<script src="../german_too.js"></script>
+<script src="../lang_data.js"></script>
+<script src="../lang.js"></script>
+<script src="../engine.js"></script>
+<script src="../content.js"></script>
+<script>
+  (async () => {
+    const log = s => document.getElementById('result').insertAdjacentText('beforeend', s + '\n');
+    let fail = 0;
+    const check = (what, got, want) => {
+      const ok = got === want;
+      if (!ok) fail++;
+      log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok ? '' : `\n     want: ${want}\n     got:  ${got}`}`);
+    };
+    await new Promise(r => setTimeout(r, 800));
+    const $ = id => document.getElementById(id);
+    const text = id => $(id).textContent;
+    const inner = (id, sel) => [...$(id).querySelectorAll(sel)].map(e => e.textContent).join('|');
+
+    // the article goes with its noun through the link, and the link keeps the noun
+    check('article through a link', text('a'), 'Das Angebot ist verbindlich und gilt bis Ende des Monats.');
+    check('…the link holds the noun', inner('a', 'a'), 'Angebot');
+    check('article through bold, and the pronoun after it', text('b'), 'Die Entscheidung fällt morgen, und sie ist endgültig.');
+    check('…bold holds the noun', inner('b', 'b'), 'Entscheidung');
+    check('two elements in one sentence', text('c'), 'Wir fahren mit dem Fahrrad auf den Bürgersteig beim Bahnhof.');
+    check('…each holds its own word', inner('c', 'a,span'), 'Fahrrad|Bürgersteig');
+    check('the link keeps its words', inner('d', 'a'), 'nach Bern');
+    check('the model moves a particle past a link', text('m'), 'Wir ziehen am Samstag nach Bern um, weil es dort schöner ist.');
+    check('…and it goes after the link, not into it', inner('m', 'a'), 'nach Bern');
+    check('words that merge ("in der" → "im") leave the noun in its link', $('n').innerHTML.replace(/ href="[^"]*"/g, ''), 'Weitere Informationen finden Sie im <a>Angebot</a>.');
+    check('a preposition that changes ("im" → "auf dem") stays out of the link', $('o').innerHTML.replace(/ href="[^"]*"/g, ''),
+      'Im <a>Krankenhaus</a>, auf dem <a>Dachboden</a> und auf dem <a>Bürgersteig</a> ist es ruhig.');
+    check('a footnote mark is not part of the word', text('e'), 'Das Fahrrad1 steht seit gestern beim Bahnhof.');
+    check('…and stays in its sup', inner('e', 'sup'), '1');
+    check('a word named in italics stays', text('f'), 'In der Schweiz sagt man Velo und nicht Fahrrad.');
+    check('code is left alone, its sentence too', inner('g', 'code'), 'Offerte');
+    check('a span laid out as a block is apart', inner('h', 'span'), 'Fahrrad');
+    check('menu words set apart by style stay apart', inner('i', 'a'), 'Startseite|Fahrrad|Kontakt');
+    check('a word split over two links: each its own word', inner('j', 'a'), 'Fahrrad|weg');
+    check('a line break ends the run', inner('k', 'a'), 'Angebot');
+    check('a paragraph of one text node as before', text('l'), 'Guten Tag, das Fahrrad steht auf dem Bürgersteig.');
+
+    // highlights lie on the changed words, also across the link
+    const marked = [...(CSS.highlights?.get('hd-changed') || [])].map(r => r.toString().trim());
+    check('highlights: the article and the noun in the link', ['Das', 'Angebot'].every(w => marked.includes(w)), true);
+
+    // pointing at the noun in the link shows the whole change, article included
+    const r = $('a').querySelector('a').getBoundingClientRect();
+    dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerType: 'mouse' }));
+    await new Promise(r => setTimeout(r, 100));
+    check('hover: the change across the link', [...(CSS.highlights.get('hd-hover') || [])].map(r => r.toString()).join('|'), 'Das Angebot');
+    // reporting the noun as a mistake: what the site wrote there, article and all
+    getSelection().selectAllChildren($('a').querySelector('a'));
+    const sel = await messages.map(fn => fn('hd-selection')).find(Boolean);
+    check('report: the change across the link', sel?.wrong?.map(w => w.to).join('|'), 'Das Angebot');
+    getSelection().removeAllRanges();
+
+    // the page changes a node of a converted sentence: converted again from what it wrote
+    $('a').firstChild.nodeValue = 'Eine ';
+    await new Promise(r => setTimeout(r, 300));
+    check('a node the page rewrote: the sentence again', text('a'), 'Ein Angebot ist verbindlich und gilt bis Ende des Monats.');
+
+    // switched off: every element exactly as the site wrote it
+    window.__set({ enabled: false });
+    await new Promise(r => setTimeout(r, 300));
+    window.__before.a = window.__before.a.replace('Die ', 'Eine ');
+    const back = Object.entries(window.__before).filter(([id]) => id !== 'result').every(([id, html]) => $(id).innerHTML === html);
+    check('switched off: the page as the site wrote it', back, true);
+    log(fail ? `${fail} failed` : 'all passed');
+    document.title = fail ? 'FAIL' : 'PASS';
+  })();
+</script>
+</body>
+</html>

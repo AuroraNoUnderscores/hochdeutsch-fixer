@@ -2,11 +2,14 @@
 // immediately, then the baby LLM settles the choices they could not decide and
 // the text is patched again. Only text nodes are touched (never the DOM
 // structure), and originals are kept so switching off restores the page.
+// A sentence that runs through a link or a bold word ("die <a>Offerte</a>") is
+// converted as one text, and the result goes back into the nodes it came from.
 (() => {
   // A PDF shown in the viewer page is converted by pdfview.js instead.
   if (document.documentElement?.hasAttribute('data-hdfx-pdf')) return;
   const E = globalThis.HD_ENGINE;
-  const originals = new Map(); // text node -> { orig, conv, counted }
+  // text node -> its run: { nodes, origs, convs (per node), orig, conv (joined), counted, pieces }
+  const originals = new Map();
   let host = location.hostname;
   let mode = 'hamburg', llm = true, count = 0, active = false, observer = null, pageMeta = false, pageGerman = false, pageSwiss = false;
   const queue = [];
@@ -87,6 +90,38 @@
     return rec.diff.list;
   };
 
+  // ---------- a run's text, node by node ----------
+  // Offsets in a run's converted text, and the nodes they fall in.
+  const runs = () => new Set(originals.values());
+  const shows = (run, n) => { const i = run.nodes.indexOf(n); return i >= 0 && originals.get(n) === run && n.nodeValue === run.convs[i]; };
+  const current = run => run.nodes.every(n => shows(run, n));
+  function starts(run) {
+    if (run.starts?.convs !== run.convs) {
+      let at = 0;
+      run.starts = { convs: run.convs, list: run.convs.map(c => { const s = at; at += c.length; return s; }) };
+    }
+    return run.starts.list;
+  }
+  // [node, from, to] for each node a span of the run's text [a, b) touches, if it still shows the run's text
+  function local(run, a, b) {
+    const st = starts(run), out = [];
+    run.nodes.forEach((n, i) => {
+      const s = st[i], e = s + run.convs[i].length;
+      if (e > a && s < b && shows(run, n)) out.push([n, Math.max(a, s) - s, Math.min(b, e) - s]);
+    });
+    return out;
+  }
+  // a run's offset as a place in a node: a start in the node it begins, an end in the one it ends
+  function point(run, k, end) {
+    const st = starts(run);
+    for (let i = 0; i < run.nodes.length; i++) {
+      const s = st[i], e = s + run.convs[i].length;
+      if (end ? k > s && k <= e : k >= s && k < e) return [run.nodes[i], k - s];
+    }
+    const i = end ? run.nodes.length - 1 : 0;
+    return [run.nodes[i], end ? run.convs[i].length : 0];
+  }
+
   // Words the model kept because they are part of a name, with their offsets in
   // the converted text: just the name word, not the article that came with it.
   function namesOf(rec) {
@@ -106,8 +141,8 @@
 
   function summary() {
     const changes = new Map(), names = new Map();
-    for (const [node, rec] of originals) {
-      if (node.nodeValue !== rec.conv) continue;
+    for (const rec of runs()) {
+      if (!current(rec)) continue;
       for (const [, , from, to] of changesOf(rec)) {
         const k = from + '\0' + to;
         changes.set(k, (changes.get(k) || 0) + 1);
@@ -139,10 +174,9 @@
       r.setEnd(node, Math.min(b, node.length));
       return r;
     };
-    for (const [node, rec] of originals) {
-      if (node.nodeValue !== rec.conv || !node.isConnected) continue;
-      for (const [a, b] of changesOf(rec)) if (b > a) changed.push(range(node, a, b));
-      for (const [a, b] of namesOf(rec)) kept.push(range(node, a, b));
+    for (const rec of runs()) {
+      for (const [a, b] of changesOf(rec)) if (b > a) for (const [node, x, y] of local(rec, a, b)) if (node.isConnected) changed.push(range(node, x, y));
+      for (const [a, b] of namesOf(rec)) for (const [node, x, y] of local(rec, a, b)) if (node.isConnected) kept.push(range(node, x, y));
     }
     CSS.highlights.set('hd-changed', new Highlight(...changed));
     CSS.highlights.set('hd-name', new Highlight(...kept));
@@ -174,7 +208,8 @@
     if (pos) { node = pos.offsetNode; off = pos.offset; }
     else { const r = document.caretRangeFromPoint?.(x, y); node = r?.startContainer; off = r?.startOffset; }
     const rec = node && originals.get(node);
-    if (!rec || node.nodeValue !== rec.conv) return null;
+    if (!rec || !shows(rec, node)) return null;
+    off += starts(rec)[rec.nodes.indexOf(node)];       // in the run's text
     const spans = [
       ...changesOf(rec).filter(([a, b]) => b > a).map(([a, b, from, to]) => ({ a, b, from, to, note: () => why(rec, a, b, from, to) })),
       ...namesOf(rec).map(([a, b, word]) => {
@@ -185,9 +220,11 @@
     ];
     for (const s of spans) {
       if (off < s.a || off > s.b) continue;
+      const parts = local(rec, s.a, s.b);
+      if (!parts.length) continue;
       const range = document.createRange();
-      range.setStart(node, s.a);
-      range.setEnd(node, Math.min(s.b, node.length));
+      range.setStart(...point(rec, s.a, false));
+      range.setEnd(...point(rec, s.b, true));
       const rect = [...range.getClientRects()].find(r => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1);
       if (rect) return { ...s, range, rect, key: s.a + ':' + s.b, node };
     }
@@ -333,7 +370,49 @@
 
   // A text node as the site wrote it, not as this extension changed it: the
   // spelling check must not count the ß written here.
-  const origText = n => { const rec = originals.get(n); return rec && n.nodeValue === rec.conv ? rec.orig : n.nodeValue; };
+  const origText = n => { const rec = originals.get(n); return rec && shows(rec, n) ? rec.origs[rec.nodes.indexOf(n)] : n.nodeValue; };
+
+  // Elements a sentence runs through ("die <a>Offerte</a>", "das <b>Velo</b>"),
+  // as long as they are laid out in the line. Not a superscript or subscript
+  // (a footnote mark: "Velo<sup>2</sup>"), not struck text, not code.
+  const INLINE = new Set(['A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'DATA', 'DFN', 'EM', 'FONT', 'I', 'INS', 'LABEL', 'MARK', 'Q', 'SMALL', 'SPAN', 'STRONG', 'TIME', 'U', 'VAR']);
+  const inline = el => {
+    if (!INLINE.has(el.tagName)) return false;
+    const d = getComputedStyle(el)?.display;   // (none in a hidden frame, in Firefox: the tag decides)
+    return !d || d === 'inline' || d === 'contents';
+  };
+  const runRoot = node => {
+    let el = node.parentElement;
+    while (el && el.parentElement && inline(el)) el = el.parentElement;
+    return el;
+  };
+  // The runs of text under an element, not looking into the blocks inside it:
+  // text nodes joined through inline elements, broken by anything else (a
+  // <br>, a block, text not to convert). Two pieces with letters touching
+  // across the boundary stay apart: a menu's "<a>Home</a><a>Velo</a>" is two
+  // words to the reader, set apart by the page's style.
+  const WORDISH = /[\p{L}\p{N}]/u;
+  function runsIn(root) {
+    const out = [];
+    let cur = [];
+    const cut = () => { if (cur.length) out.push(cur); cur = []; };
+    const visit = el => {
+      for (const n of el.childNodes) {
+        if (n.nodeType === Node.TEXT_NODE) {
+          if (!n.nodeValue) continue;
+          if (!eligible(n)) { cut(); continue; }
+          const prev = cur[cur.length - 1];
+          if (prev && WORDISH.test(origText(prev).slice(-1)) && WORDISH.test(origText(n)[0])) cut();
+          cur.push(n);
+        } else if (n.nodeType === Node.ELEMENT_NODE) {
+          if (inline(n)) visit(n); else cut();
+        }
+      }
+    };
+    visit(root);
+    cut();
+    return out;
+  }
 
   // Text of an element as the site wrote it: script and style contents would
   // otherwise count towards the language check and the topic cues.
@@ -394,45 +473,175 @@
     return r && r.bottom > 0 && r.top < innerHeight;
   };
 
-  function fix(node) {
-    if (originals.get(node)?.conv === node.nodeValue) return; // our own write
-    if (!eligible(node)) return;
-    const info = blockInfo(node);
+  // A run's converted text, back into its nodes. Text that stayed goes back
+  // where it was; a changed word into the node its original was in (split by
+  // its letters if it was in two); words in a changed stretch pair up in order.
+  // A word only added ("zügeln … nach Bern" → "ziehen … nach Bern um") goes,
+  // where it lands between two nodes, into the outer one: not into the link.
+  function spread(run, conv) {
+    const { nodes, origs, orig } = run;
+    if (nodes.length === 1) return [conv];
+    if (conv === orig) return origs.slice();
+    const owner = [];
+    origs.forEach((t, n) => { for (let k = 0; k < t.length; k++) owner.push(n); });
+    const root = runRoot(nodes[0]);
+    const depth = nodes.map(n => { let d = 0; for (let e = n.parentElement; e && e !== root; e = e.parentElement) d++; return d; });
+    const out = origs.map(() => '');
+    const x = [...orig.matchAll(TOKEN)], y = conv.match(TOKEN) || [];
+    const ownersOf = t => { const os = []; for (let k = t.index; k < t.index + t[0].length; k++) if (os[os.length - 1] !== owner[k]) os.push(owner[k]); return os; };
+    // a word in place of another: in its node, or each node its part of it
+    const put = (t, word) => {
+      const os = ownersOf(t);
+      if (os.length === 1) { out[os[0]] += word; return; }
+      let at = 0, prev = 0;
+      os.forEach((n, k) => {
+        for (let c = t.index; c < t.index + t[0].length; c++) if (owner[c] === n) at++;
+        const cut = k === os.length - 1 ? word.length : Math.max(prev, splitAt(t[0], word, at));
+        out[n] += word.slice(prev, cut);
+        prev = cut;
+      });
+    };
+    const isWord = t => /\S/.test(t);
+    // A changed stretch: xs of the original became ys.
+    const hunk = (xs, ys, at) => {
+      if (!ys.length) return;
+      const os = [...new Set(xs.flatMap(ownersOf))];
+      if (!xs.length) {                                  // only added: between two nodes, the outer one
+        const before = owner[at - 1], after = owner[at];
+        const n = before == null ? after : after == null || before === after || depth[before] <= depth[after] ? before : after;
+        out[n] += ys.join('');
+      } else if (os.length === 1 || !xs.some(t => isWord(t[0]))) out[os[0]] += ys.join('');
+      else if (xs.length === ys.length) xs.forEach((t, k) => put(t, ys[k]));
+      else {
+        // Words pair up from the end: a noun phrase ends in its noun, and what
+        // merges or appears is at its front ("in der <a>Offerte</a>" → "im
+        // <a>Angebot</a>", "im <a>Estrich</a>" → "auf dem <a>Dachboden</a>").
+        // Spaces go with the word before them (the first's, with it).
+        const xw = xs.filter(t => isWord(t[0]));
+        const nw = ys.filter(isWord).length;
+        let w = 0, gap = '', last = null;
+        for (const t of ys) {
+          if (!isWord(t)) { gap += t; continue; }
+          const src = xw[Math.max(0, xw.length - nw + w)];
+          if (gap) { out[last ?? ownersOf(src)[0]] += gap; gap = ''; }
+          if (w >= nw - xw.length) put(src, t); else out[ownersOf(src)[0]] += t;
+          last = ownersOf(src).at(-1);
+          w++;
+        }
+        if (gap) out[last ?? os[os.length - 1]] += gap;
+      }
+    };
+    // Which tokens stayed: the longest common run of tokens (not the first
+    // match: "auf dem" may come twice in a sentence), after what is the same
+    // at both ends.
+    let lo = 0;
+    while (lo < x.length && lo < y.length && x[lo][0] === y[lo]) lo++;
+    let hx = x.length, hy = y.length;
+    while (hx > lo && hy > lo && x[hx - 1][0] === y[hy - 1]) { hx--; hy--; }
+    const n = hx - lo, m = hy - lo;
+    if (n * m > 4e6) return null;
+    const L = new Uint32Array((n + 1) * (m + 1));
+    for (let p = n - 1; p >= 0; p--)
+      for (let q = m - 1; q >= 0; q--)
+        L[p * (m + 1) + q] = x[lo + p][0] === y[lo + q] ? L[(p + 1) * (m + 1) + q + 1] + 1 : Math.max(L[(p + 1) * (m + 1) + q], L[p * (m + 1) + q + 1]);
+    for (let k = 0; k < lo; k++) put(x[k], y[k]);
+    let p = 0, q = 0, hp = 0, hq = 0;
+    const flush = () => { hunk(x.slice(lo + hp, lo + p), y.slice(lo + hq, lo + q), lo + hp < x.length ? x[lo + hp].index : orig.length); };
+    while (p < n || q < m) {
+      if (p < n && q < m && x[lo + p][0] === y[lo + q] && L[p * (m + 1) + q] === L[(p + 1) * (m + 1) + q + 1] + 1) {
+        flush();
+        put(x[lo + p], y[lo + q]);
+        p++; q++; hp = p; hq = q;
+      } else if (q < m && (p >= n || L[p * (m + 1) + q + 1] >= L[(p + 1) * (m + 1) + q])) q++;
+      else p++;
+    }
+    flush();
+    for (let k = 0; k < x.length - hx; k++) put(x[hx + k], y[hy + k]);
+    return out.join('') === conv ? out : null;
+  }
+
+  // Split a word's replacement where the original was split ("Vel" "o").
+  function splitAt(orig, repl, at) {
+    let p = 0;
+    while (p < orig.length && p < repl.length && orig[p] === repl[p]) p++;
+    let q = 0;
+    while (q < orig.length - p && q < repl.length - p && orig[orig.length - 1 - q] === repl[repl.length - 1 - q]) q++;
+    if (at <= p) return at;
+    if (at >= orig.length - q) return repl.length - (orig.length - at);
+    return p;
+  }
+
+  const write = run => run.nodes.forEach((n, i) => { if (n.nodeValue !== run.convs[i]) n.nodeValue = run.convs[i]; });
+
+  function convert(nodes) {
+    const prev = originals.get(nodes[0]);
+    if (prev && prev.nodes.length === nodes.length && nodes.every((n, i) => prev.nodes[i] === n) && current(prev)) return;   // as it was
+    const origs = nodes.map(origText);
+    const orig = origs.join('');
+    const info = blockInfo(nodes[0]);
     // Text already in German spelling keeps its ss and its German words.
-    const r = E.convert(node.nodeValue, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
+    const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
     const choices = r.pieces.some(p => typeof p === 'object');
-    if (!r.changes && !choices) return;
-    const rec = { orig: node.nodeValue, conv: r.changes ? r.text : node.nodeValue, counted: r.changes, pieces: r.pieces };
-    originals.set(node, rec);
-    if (r.changes) { node.nodeValue = r.text; count += r.changes; report(); }
+    if (!r.changes && !choices) {
+      // nothing to change (any more): what an earlier run had changed goes back
+      for (const n of nodes) {
+        const old = originals.get(n);
+        if (!old) continue;
+        const was = origText(n);
+        originals.delete(n);
+        if (n.nodeValue !== was) n.nodeValue = was;
+      }
+      return;
+    }
+    const run = { nodes, origs, orig, conv: r.changes ? r.text : orig, counted: r.changes, pieces: r.pieces };
+    run.convs = spread(run, run.conv);
+    if (!run.convs) {                          // the words would not go back into their nodes: each on its own
+      if (nodes.length > 1) nodes.forEach(n => convert([n]));
+      return;
+    }
+    for (const n of nodes) originals.set(n, run);
+    write(run);
+    if (r.changes) { count += r.changes; report(); }
     if (choices && llm) {
-      const item = { node, rec, pieces: r.pieces, fixed: r.fixed };
-      inView(node) ? queue.unshift(item) : queue.push(item);
+      const item = { run, pieces: r.pieces, fixed: r.fixed };
+      inView(nodes[0]) ? queue.unshift(item) : queue.push(item);
       pump();
     }
+  }
+
+  function fix(node) {
+    const old = originals.get(node);
+    if (old && shows(old, node)) return;       // our own write
+    const root = runRoot(node);
+    if (!root) return;
+    const run = runsIn(root).find(r => r.includes(node));
+    if (run) convert(run);
   }
 
   async function pump() {
     if (pumping || !llm) return;
     pumping = true;
     while (queue.length && active && llm) {
-      const { node, rec, pieces, fixed } = queue.shift();
-      if (originals.get(node) !== rec || rec.conv !== node.nodeValue) continue; // page moved on
+      const { run, pieces, fixed } = queue.shift();
+      if (!current(run)) continue;             // page moved on
       let moved = false;
       try {
         // ranked: the model answered for this text (not loaded yet, or the
         // background gone, and the rules' picks stand)
         moved = await E.resolve(pieces, jobs => browser.runtime.sendMessage({ type: 'rank', jobs })
-          .then(picks => { if (picks) rec.ranked = true; return picks; }));
+          .then(picks => { if (picks) run.ranked = true; return picks; }));
       } catch { /* background not available */ }
       if (!moved || !active) { report(); continue; }   // names the model kept still count for the list
-      if (originals.get(node) !== rec || rec.conv !== node.nodeValue) continue;
+      if (!current(run)) continue;
       const text = E.renderPieces(pieces);
+      const convs = spread(run, text);
+      if (!convs) continue;
       const now = fixed + E.countChoices(pieces);
-      count += now - rec.counted;
-      rec.counted = now;
-      rec.conv = text;
-      node.nodeValue = text;
+      count += now - run.counted;
+      run.counted = now;
+      run.conv = text;
+      run.convs = convs;
+      write(run);
       report();
     }
     pumping = false;
@@ -441,8 +650,14 @@
   function walk(root) {
     if (root.nodeType === Node.TEXT_NODE) return fix(root);
     if (root.nodeType !== Node.ELEMENT_NODE) return;
+    const done = new Set();
     const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    for (let n; (n = tw.nextNode());) fix(n);
+    for (let n; (n = tw.nextNode());) {
+      const r = runRoot(n);
+      if (!r || done.has(r)) continue;
+      done.add(r);
+      for (const run of runsIn(r)) convert(run);
+    }
   }
 
   // A whole page about language (a spelling blog, a dictionary entry) is left
@@ -488,7 +703,7 @@
     observer?.disconnect();
     observer = null;
     queue.length = 0;
-    for (const [node, { orig, conv }] of originals) if (node.nodeValue === conv) node.nodeValue = orig;
+    for (const [node, run] of originals) if (shows(run, node)) node.nodeValue = run.origs[run.nodes.indexOf(node)];
     originals.clear();
     count = 0;
     report();
@@ -533,9 +748,24 @@
     // it became and why, with the text around the original, so it can be put back.
     const wrong = [];
     const range = sel.rangeCount ? sel.getRangeAt(0) : null;
-    const node = range?.startContainer, rec = node && originals.get(node);
-    if (rec && node.nodeValue === rec.conv) {
-      const lo = range.startOffset, hi = range.endContainer === node ? range.endOffset : node.length;
+    // (a selection may start or end at an element, the whole link selected: the text inside it)
+    const inText = (c, o, end) => {
+      if (!c || c.nodeType === Node.TEXT_NODE) return [c, o];
+      const kid = c.childNodes[end ? o - 1 : o];
+      if (!kid) return [c, o];
+      if (kid.nodeType === Node.TEXT_NODE) return end ? [kid, kid.length] : [kid, 0];
+      const tw = document.createTreeWalker(kid, NodeFilter.SHOW_TEXT);
+      let t = tw.nextNode(), last = t;
+      if (!end) return t ? [t, 0] : [c, o];
+      while ((t = tw.nextNode())) last = t;
+      return last ? [last, last.length] : [c, o];
+    };
+    const [node, startOff] = inText(range?.startContainer, range?.startOffset, false);
+    const [endNode, endOff] = inText(range?.endContainer, range?.endOffset, true);
+    const rec = node && originals.get(node);
+    if (rec && shows(rec, node)) {
+      const st = starts(rec), at = st[rec.nodes.indexOf(node)], end = rec.nodes.indexOf(endNode);
+      const lo = at + startOff, hi = end >= 0 && shows(rec, endNode) ? st[end] + endOff : at + node.length;
       for (const [a, b, from, to] of changesOf(rec)) {
         if (!(a < Math.max(hi, lo + 1) && b > lo) || !from) continue;
         let at = -1;                                  // the occurrence of `from` nearest to where it now stands

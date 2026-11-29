@@ -21,7 +21,7 @@ pick `manifest.json`. Temporary add-ons disappear when Firefox restarts.
 
 ## How it works
 
-Two passes over every text node:
+Two passes over the page's text:
 
 1. **Rules** (`dictionary.js`, `morph.js`, `engine.js`) run instantly: vocabulary,
    grammar, article agreement, and a first guess at every ss/ß. The page always
@@ -37,6 +37,28 @@ Two passes over every text node:
 
 Neither model writes text: they choose among spellings and candidates the rules
 produced.
+
+### Sentences through links and bold words
+
+A sentence is often split over several elements: "die <a>Offerte</a>", "der
+<b>Entscheid</b>". Each text node on its own would leave the article as it was
+("die Angebot"). So the text nodes of a block that are joined only through
+inline elements (`a`, `b`, `strong`, `em`, `span`, `mark` …, laid out inline)
+are converted as one text, and the result goes back into the nodes it came
+from: text that stayed stays where it was, a changed word goes into the node
+its original was in, and the words of a changed stretch pair up from its end,
+where a noun phrase has its noun, so "in der <a>Offerte</a>" becomes "im
+<a>Angebot</a>" and "im <a>Estrich</a>" "auf dem <a>Dachboden</a>". A word only
+added, where it lands between two nodes, goes into the outer one: "zügeln
+<a>nach Bern</a>" becomes "ziehen <a>nach Bern</a> um", not "<a>nach Bern
+um</a>". Highlights, the card on hover and *Report a mistake* follow a change
+across its nodes; switching off puts every node back as it was.
+
+Nothing is joined across a line break, a block, a superscript or subscript (a
+footnote mark, "Velo<sup>1</sup>"), struck text, code, a word set off as a
+mention ("man sagt <em>Velo</em>") or text in another language, nor where two
+elements meet with letters on both sides: a menu's "<a>Home</a><a>Velo</a>" is
+two words to the reader, set apart by the page's style (`dev/inline.html`).
 
 ### Why a trained model decides ss/ß, not rules
 
@@ -518,6 +540,9 @@ browser may cache scripts between edits, so reload hard):
 - `dev/e2e.html` — rules + model, 21 cases.
 - `dev/names.html` — names kept, ordinary words still changed, end to end.
 - `dev/page.html` — the real content script on a page, with the extension API stubbed.
+- `dev/inline.html` — sentences through links and bold words: each element keeps
+  its own part of the converted text; highlights, hover, reporting and switching
+  off across them (model stubbed).
 - `dev/languages.html` — the real content script, rules only, on a page mixing
   German, English, French and Italian with no `lang` to go by.
 - `dev/changes.html` — the changed-words list, the highlights and the card shown on hover, end to end.
@@ -569,8 +594,9 @@ browser may cache scripts between edits, so reload hard):
   agree with the noun are re-inflected ("verbindliche Offerte" → "verbindliches
   Angebot"), and the model may keep them as they were; a noun whose own form shows
   the genitive keeps it ("Umschreibung Führerausweises" → "Führerscheins").
-- Split text: an article and its noun in different text nodes ("die
-  <a>Offerte</a>") are converted separately, so the article stays.
+- A word set off as a mention splits its sentence there, also when it is only
+  emphasis: in "Ein <i>sehr</i> grosser <b>Entscheid</b>" the article before the
+  "sehr" stays "Ein".
 - Vocabulary is a list. On 300 random .ch sentences containing a dictionary word,
   the remaining misses were mostly names the model did not recognise (a café
   called "Kafi Franz", "STAR Coiffeur") and Swiss words not in the list.
