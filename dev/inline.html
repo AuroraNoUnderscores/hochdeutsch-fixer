@@ -3,6 +3,7 @@
 <meta charset="utf-8">
 <title>Across inline elements</title>
 <style>nav a { margin-right: 1em } .blockish { display: block }</style>
+<link rel="alternate stylesheet" title="Grosse Schrift" href="data:text/css,body%7Bfont-size%3A120%25%7D">
 <body>
 <div id="main">
 <p id="a">Die <a href="#">Offerte</a> ist verbindlich und gilt bis Ende Monat.</p>
@@ -23,10 +24,12 @@
 <p id="q">Ein <i>sehr</i> grosser <b>Entscheid</b> für die ganze Familie.</p>
 <input id="u" placeholder="Velo suchen">
 <input id="v" type="submit" value="Offerte anfordern">
+<form id="v3" onsubmit="return false"><input id="v2" type="submit" name="aktion" value="Offerte anfordern"></form>
 <input id="w" value="Mein Velo">
 <a id="x" href="#" title="Zum Velo-Shop">Shop</a>
 <span id="y" title="Wir zügeln am Samstag nach Bern">Umzug</span>
 <p id="m">Wir zügeln am Samstag <a href="#">nach Bern</a>, weil es dort schöner ist.</p>
+<p id="z">Wir stellen das <a href="#">Velo</a> heute Abend <b>auf das Trottoir</b> beim Bahnhof.</p>
 </div>
 <!-- words named, each paragraph its own block (long enough to be its own context) -->
 <div id="names">
@@ -34,6 +37,7 @@
 <p id="s">Auf dem alten Schild beim Eingang steht „<i>Velo</i>“ in grossen roten Buchstaben.</p>
 <p id="t"><i>Spital</i> heisst bei uns das grosse Haus am See, in dem die Kranken liegen.</p>
 <p id="t2">Die Leute in Zürich nennen es <i>Velo</i>, und wir fahren jeden Tag damit zur Arbeit.</p>
+<p id="t4">Früher hieß <i>Velo</i> bei uns das Ding mit zwei Rädern und einem Sattel.</p>
 <p id="t3"><i>Trottoir</i> ist im Dialekt der Weg neben der Strasse, auf dem man zu Fuss geht.</p>
 </div>
 <pre id="result" style="margin-top:1em"></pre>
@@ -107,11 +111,14 @@
     check('a word in italics that "heisst" something is named', inner('t', 'i'), 'Spital');
     check('a naming word a few words before the italics', inner('t2', 'i'), 'Velo');
     check('a naming word a few words after the italics', inner('t3', 'i'), 'Trottoir');
+    check('a naming word that ends in ß ("hieß")', inner('t4', 'i'), 'Velo');
     // what the reader sees in attributes
     check('a placeholder', $('u').getAttribute('placeholder'), 'Fahrrad suchen');
     check('a button written as its value', $('v').value, 'Angebot anfordern');
     check('a field\'s own value is left alone', $('w').value, 'Mein Velo');
+    check('a submit button with a name keeps the value the form sends', $('v2').value, 'Offerte anfordern');
     check('a tooltip', $('x').title, 'Zum Fahrrad-Shop');
+    check('a style sheet title in the head stays (it names the style set)', document.querySelector('link[title]').title, 'Grosse Schrift');
     check('the model decides in a tooltip too', $('y').title, 'Wir ziehen am Samstag nach Bern um');
 
     // highlights lie on the changed words, also across the link
@@ -138,12 +145,25 @@
     check('a node the page rewrote: the sentence again', text('a'), 'Ein Angebot ist verbindlich und gilt bis Ende des Monats.');
     check('a tooltip the page rewrote', $('x').title, 'Zum Fahrrad-Laden');
     check('…and the changes are counted once', await status(), before);
+    // the page splits a converted sentence (a block between its parts), then
+    // rewrites a node of it: the part left over is converted on its own, counted once
+    const z = $('z');
+    z.insertBefore(Object.assign(document.createElement('div'), { textContent: 'Werbung' }), z.querySelector('b').previousSibling);
+    await new Promise(r => setTimeout(r, 100));
+    z.firstChild.nodeValue = 'Ihr stellt das ';
+    await new Promise(r => setTimeout(r, 300));
+    check('a sentence the page split: both parts converted', z.textContent, 'Ihr stellt das FahrradWerbung heute Abend auf den Bürgersteig beim Bahnhof.');
+    const split = await status();
+    window.__set({ enabled: false }); await new Promise(r => setTimeout(r, 300));
+    window.__set({ enabled: true }); await new Promise(r => setTimeout(r, 600));
+    check('…and its changes counted once (as converted afresh)', split, await status());
 
     // switched off: every element exactly as the site wrote it
     window.__set({ enabled: false });
     await new Promise(r => setTimeout(r, 300));
     window.__before.a = window.__before.a.replace('Die ', 'Eine ');
     window.__before.x = window.__before.x.replace('Zum Velo-Shop', 'Zum Velo-Laden');
+    window.__before.z = window.__before.z.replace('Wir stellen das ', 'Ihr stellt das ').replace('</a> heute', '</a><div>Werbung</div> heute');
     const back = Object.entries(window.__before).filter(([id]) => id !== 'result').every(([id, html]) => $(id).outerHTML === html);
     check('switched off: the page as the site wrote it', back, true);
     window.__set({ enabled: true });              // and on again, to look at

@@ -587,7 +587,9 @@ browser may cache scripts between edits, so reload hard):
 - Only the text you can see is changed: the page's text, and the attributes a
   reader sees (a search box's placeholder, a button written as
   `<input type="submit" value="…">`, a tooltip's `title`). What is typed into a
-  field, code blocks and alt text are left alone.
+  field, code blocks and alt text are left alone, and so are a submit button
+  with a `name` (its value is sent with the form) and titles in the page's head
+  (a style sheet's title names its style set).
 - Text inside web components' own shadow DOM (their built-in labels) is not
   reached; what a page puts into them through slots is ordinary page text and is
   converted.

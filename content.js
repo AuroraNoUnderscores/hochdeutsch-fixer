@@ -381,8 +381,9 @@
   // (a naming word up to three words before them, or a few words after them:
   // "die Zürcher nennen es <i>Velo</i>", "<i>Velo</i> ist das Schweizer Wort")
   const NAMING = 'sagt|sagen|sagte|sagten|heisst|heißt|heissen|heißen|hiess|hieß|hiessen|hießen|nennt|nennen|nannte|nannten|schreibt|schreiben|schrieb|spricht|sprechen|sprach|statt|anstatt|anstelle|Wort|Wörter|Worte|Begriff|Begriffe|Ausdruck|Ausdrücke|Bezeichnung|Bezeichnungen|Helvetismus|Helvetismen';
-  const NAMING_BEFORE = new RegExp(`(?:\\b(?:${NAMING})\\b(?:[\\s,:]+[^\\s.!?]+){0,3}|[„“"«»‹›‚‘])[\\s,:]*$`, 'iu');
-  const NAMING_AFTER = new RegExp(`^(?:[“”"»«‹›‘’]|\\s*[(=]|[^.!?]{0,40}?\\b(?:heisst|heißt|heissen|heißen|bedeutet|meint|sagt man|nennt man|Wort|Wörter|Begriff|Ausdruck|Bezeichnung|Helvetismus|Helvetismen|schweizerisch|Schweizerdeutsch|Mundart|Dialekt)\\b)`, 'iu');
+  // (word edges by letters: \b knows only ASCII, so "hieß" never ended a word)
+  const NAMING_BEFORE = new RegExp(`(?:(?<![\\p{L}\\p{N}])(?:${NAMING})(?![\\p{L}\\p{N}])(?:[\\s,:]+[^\\s.!?]+){0,3}|[„“"«»‹›‚‘])[\\s,:]*$`, 'iu');
+  const NAMING_AFTER = new RegExp(`^(?:[“”"»«‹›‘’]|\\s*[(=]|[^.!?]{0,40}?(?<![\\p{L}\\p{N}])(?:heisst|heißt|heissen|heißen|bedeutet|meint|sagt man|nennt man|Wort|Wörter|Begriff|Ausdruck|Bezeichnung|Helvetismus|Helvetismen|schweizerisch|Schweizerdeutsch|Mundart|Dialekt)(?![\\p{L}\\p{N}]))`, 'iu');
   const LIST = /^\s*(?:,|und|oder|bzw\.|sowie|\/)\s*$/;
   const words = el => el.textContent.trim().split(/\s+/).length;
   const named = new WeakMap();
@@ -632,39 +633,41 @@
     if (prev && prev.nodes.length === nodes.length && nodes.every((n, i) => prev.nodes[i] === n) && current(prev)) return;   // as it was
     const origs = nodes.map(origText);
     const orig = origs.join('');
-    // earlier runs this one takes the place of: their changes no longer count
-    const replaced = [...new Set(nodes.map(n => originals.get(n)).filter(Boolean))].filter(o => o.nodes.every(n => nodes.includes(n)));
-    for (const o of replaced) count -= o.counted;
-    if (replaced.length) report();
+    // Earlier runs over any of these nodes are let go: their changes no longer
+    // count. One that also had nodes outside this run (the page split its
+    // sentence) puts those back, and they are converted again with their own run.
+    const olds = [...new Set(nodes.map(n => originals.get(n)).filter(Boolean))];
+    const rest = [];
+    for (const o of olds) {
+      count -= o.counted;
+      o.nodes.forEach((n, i) => {
+        if (originals.get(n) !== o) return;
+        if (!nodes.includes(n)) { if (n.nodeValue === o.convs[i]) n.nodeValue = o.origs[i]; rest.push(n); }
+        originals.delete(n);
+      });
+    }
+    if (olds.length) report();
+    const restore = () => nodes.forEach((n, i) => { if (n.nodeValue !== origs[i]) n.nodeValue = origs[i]; });
     const info = blockInfo(nodes[0]);
     // Text already in German spelling keeps its ss and its German words.
     const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
     const choices = r.pieces.some(p => typeof p === 'object');
-    if (!r.changes && !choices) {
-      // nothing to change (any more): what an earlier run had changed goes back
-      for (const n of nodes) {
-        const old = originals.get(n);
-        if (!old) continue;
-        const was = origText(n);
-        originals.delete(n);
-        if (n.nodeValue !== was) n.nodeValue = was;
-      }
-      return;
-    }
     const run = { nodes, origs, orig, conv: r.changes ? r.text : orig, counted: r.changes, pieces: r.pieces };
-    run.convs = spread(run, run.conv);
-    if (!run.convs) {                          // the words would not go back into their nodes: each on its own
+    if (!r.changes && !choices) restore();     // nothing to change (any more): what an earlier run had changed goes back
+    else if (!(run.convs = spread(run, run.conv))) {
+      restore();                               // the words would not go back into their nodes: each on its own
       if (nodes.length > 1) nodes.forEach(n => convert([n]));
-      return;
+    } else {
+      for (const n of nodes) originals.set(n, run);
+      write(run);
+      if (r.changes) { count += r.changes; report(); }
+      if (choices && llm) {
+        const item = { run, pieces: r.pieces, fixed: r.fixed };
+        inView(nodes[0]) ? queue.unshift(item) : queue.push(item);
+        pump();
+      }
     }
-    for (const n of nodes) originals.set(n, run);
-    write(run);
-    if (r.changes) { count += r.changes; report(); }
-    if (choices && llm) {
-      const item = { run, pieces: r.pieces, fixed: r.fixed };
-      inView(nodes[0]) ? queue.unshift(item) : queue.push(item);
-      pump();
-    }
+    for (const n of rest) if (!originals.has(n) && n.isConnected) fix(n);
   }
 
   function fix(node) {
@@ -722,8 +725,11 @@
   const ATTRS = ['placeholder', 'title', 'value'];
   const ATTR_SEL = '[placeholder],[title],input[value]';
   const attrs = new Map();       // element -> Map(attribute -> { orig, conv, counted })
-  const shownAttr = (el, name) => name === 'title' || (name === 'placeholder' ? /^(?:INPUT|TEXTAREA)$/.test(el.tagName)
-    : name === 'value' && el.tagName === 'INPUT' && /^(?:submit|button|reset)$/i.test(el.type));
+  // (a submit button with a name sends its value with the form: that one stays.
+  // A title in the head names a style sheet set: renaming it switches styles off.)
+  const shownAttr = (el, name) => (name === 'title' ? !el.closest('head')
+    : name === 'placeholder' ? /^(?:INPUT|TEXTAREA)$/.test(el.tagName)
+    : name === 'value' && el.tagName === 'INPUT' && (/^(?:button|reset)$/i.test(el.type) || (/^submit$/i.test(el.type) && !el.name)));
   function fixAttr(el, name) {
     if (!active || !shownAttr(el, name) || !el.hasAttribute(name)) return;
     const value = el.getAttribute(name), old = attrs.get(el)?.get(name);
