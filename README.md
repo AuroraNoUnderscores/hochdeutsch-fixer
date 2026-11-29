@@ -95,7 +95,9 @@ spelling: places, organisations and titles take ß like any word ("Bahnhofstraß
 "in Straßburg"). Keeping organisations and titles too measured 6.45 instead of
 4.72 errors per 1000 on held-out web text, since German writes "Universitätsklinik
 Gießen" and "Stiftung Preußischer Kulturbesitz". The price: a company named after
-someone ("Weiss AG") becomes "Weiß AG".
+someone ("Weiss AG") becomes "Weiß AG". A greeting opening a sentence
+("Grüezi!", "Hoi, …") is not asked about at all: the model took "Grüezi" before
+"Ich habe mein Velo …" for a place, at 0.89. Inside a name ("Café Grüezi") it is.
 
 ### Which language
 

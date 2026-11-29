@@ -490,7 +490,7 @@
       const pred = D.predicative?.[w];
       if (pred && SEIN.test(text.slice(start, tok.at).split(/[,;:]/).pop())) { tok.s = pred; continue; }
       const hit = lookup(t, w);
-      if (hit !== undefined) { tok.s = matchCase(w, hit); nameable(tok); continue; }
+      if (hit !== undefined) { tok.s = matchCase(w, hit); if (!(GREETINGS.has(w) && atSentenceStart(text, tok.at))) nameable(tok); continue; }
       const v = verb(t, w, text.slice(start, tok.at), text.slice(end, end + 40));
       if (v !== undefined) { if (typeof v === 'string') tok.s = v; else tok.piece = v; continue; }
       if (t.amb.has(w)) {
@@ -528,6 +528,10 @@
   // A capitalised word the rules changed could be part of a name: "Heiligen-Geist-
   // Spital", "Lucie Poulet", "Kinderspital Zürich". The change becomes a piece the
   // eszett model can veto, since the same pass also marks names (training/names_data.py).
+  // A greeting opening a sentence is no name, whatever the model makes of it:
+  // "Grüezi! Ich habe mein Velo …" was a place to it at 0.89. Inside a name
+  // ("Café Grüezi", "Hotel Sali") it comes after another word, and is asked.
+  const GREETINGS = new Set(['Grüezi', 'Grüessech', 'Salü', 'Sali', 'Hoi', 'Servus', 'Merci', 'Adieu', 'Tschau']);
   function nameable(tok, piece) {
     if (!isUpper(tok.w[0])) return piece;
     if (!piece) {

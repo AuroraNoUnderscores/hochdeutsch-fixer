@@ -146,6 +146,7 @@
     window.__before.x = window.__before.x.replace('Zum Velo-Shop', 'Zum Velo-Laden');
     const back = Object.entries(window.__before).filter(([id]) => id !== 'result').every(([id, html]) => $(id).outerHTML === html);
     check('switched off: the page as the site wrote it', back, true);
+    window.__set({ enabled: true });              // and on again, to look at
     log(fail ? `${fail} failed` : 'all passed');
     document.title = fail ? 'FAIL' : 'PASS';
   })();

@@ -295,5 +295,15 @@ for (const [input, want] of [['GYROS VOM POULET', 'Gyros Vom Poulet'], ['Die SBB
   E.resolve(r.pieces, jobs => { seen = jobs.find(j => j.type === 'eszett')?.text ?? input; return Promise.resolve(null); });
   if (seen !== want) { fail++; log(`FAIL model text\n  in:   ${input}\n  want: ${want}\n  got:  ${seen}`); }
 }
+// a greeting opening a sentence is not sent to the model as a possible name
+// ("Grüezi! Ich habe mein Velo …" was a place to it at 0.89); inside a name it is
+for (const [input, mode, want] of [['Grüezi! Ich habe mein Velo auf dem Trottoir parkiert.', 'hamburg', false],
+                                   ['Hoi, wie geht es?', 'neutral', false],
+                                   ['Wir trinken einen Kaffee im Café Grüezi.', 'neutral', true]]) {
+  total++;
+  const word = input.match(/Grüezi|Hoi/)[0];
+  const asked = E.convert(input, { mode }).pieces.some(p => typeof p === 'object' && p.name && p.orig?.includes(word));
+  if (asked !== want) { fail++; log(`FAIL name check for "${word}"\n  in:   ${input}\n  want: ${want}\n  got:  ${asked}`); }
+}
 log(`${total - fail}/${total} passed`);
 if (typeof process !== 'undefined') process.exit(fail ? 1 : 0);
