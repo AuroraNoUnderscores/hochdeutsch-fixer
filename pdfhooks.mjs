@@ -299,7 +299,7 @@ function canvas(page, operatorList) {
   const state = ready.get(page._pageIndex);
   if (!state || !state.ranges.length) return undefined;
   const run = { cursor: 0, ops: operatorList };
-  return (gfx, glyphs) => {
+  const draw = (gfx, glyphs) => {
     const font = gfx.current.font;
     if (!font || font.isType3Font || font.vertical) return null;
     const loaded = font.loadedName;
@@ -570,6 +570,33 @@ function canvas(page, operatorList) {
     // letter under it where the accent began, so dropping it moves nothing)
     if (!line && perUser && !partial) placed(state, glyphs, gItem, clean, outItem, scale, perUser, advOf, hits);
     return { glyphs: clean, scale, more };
+  };
+  // Every run above is placed from where the PDF puts it. Most runs are put
+  // somewhere (Td, Tm), but a run may also go on from where the one before it
+  // ended (pdfTeX does after a colour change, such as a coloured or boxed link
+  // in "Gleichung (2.7)"), and then it starts wherever the one before's new
+  // width left it: moved once by that, and once more by the move above meant
+  // for it. Such a run starts where the PDF had it, and goes on from there.
+  return (gfx, glyphs) => {
+    const cur = gfx.current, x = cur.x, y = cur.y, last = run.last;
+    run.last = null;
+    const r = draw(gfx, glyphs);
+    const font = cur.font, size = cur.fontSize;
+    if (!font || font.isType3Font || font.vertical || !size) return r;
+    const h = cur.textHScale * (cur.fontDirection || 1);
+    const eps = 1e-3 * Math.max(1, Math.abs(size));
+    const drift = last && Math.abs(x - last.x) < eps && Math.abs(y - last.y) < eps ? last.drift : 0;
+    const width = list => list.reduce((w, g) => w + (typeof g === 'number' ? -g * size / 1000
+      : g ? (g.width || 0) * size * cur.fontMatrix[0] + cur.charSpacing + (g.isSpace ? cur.wordSpacing : 0) : 0), 0);
+    const back = scl => drift * 1000 / (size * h * scl);   // a kerning number taking the drift back
+    let out = r;
+    if (drift && h) {
+      out = r ? { ...r, glyphs: [back(r.scale || 1), ...r.glyphs] } : { glyphs: [back(1), ...glyphs], scale: 1, more: null };
+      if (out.more) out.more = out.more.map(m => ({ ...m, glyphs: [back(m.scale || 1), ...m.glyphs] }));
+    }
+    const end = x + h * (out?.scale ?? 1) * width(out ? out.glyphs : glyphs);
+    run.last = { x: end, y, drift: end - (x - drift + h * width(glyphs)) };
+    return out;
   };
 }
 

@@ -153,5 +153,41 @@ check('a line in one run', one, ['Mit dem Fahrrad zur Arbeit.']);
   check('an accent on its own takes no room: nothing after it moves', drawn[3], null);
 }
 
+// A run the PDF draws on from where the one before ended (no Td between them):
+// pdfTeX does after a colour change, so a link's "2.7" in "Gemäss Gleichung
+// (2.7)" goes on from the "(" before it. "Gemäß" is narrower, so the "(" ends
+// further left, and the "2.7" starting there must not be moved left once more
+// (it lay over the brackets): it starts where it would if the PDF had placed it.
+{
+  const str = 'Gemäss Gleichung (2.7) sind';
+  answer = { edits: [{ i: 0, s: 0, e: 6, t: 'Gemäß', lineLast: 0, room: 0 }], version: 1 };
+  const items = [{ str, hasEOL: true, transform: [12, 0, 0, 12, 0, 0], width: str.length * 6, height: 12, fontName: 'f1' }];
+  const glyph = ch => (ch === ' ' ? { unicode: ' ', fontChar: ' ', width: 500, isSpace: true, isInFont: true } : { unicode: ch, fontChar: ch, width: 500, isSpace: false, isInFont: true });
+  const parts = ['Gemäss Gleichung (', '2.7', ') sind'];
+  // where each run's first letter is drawn, the runs placed by the PDF or going on from the one before
+  const starts = async (index, goOn) => {
+    const pg = { _pageIndex: index, view: [0, 0, 600, 800], getTextContent: async () => ({ items, styles: {} }) };
+    await prepare(pg);
+    const hook = canvas(pg, { fnArray: [], argsArray: [] });
+    const cur = { font: { loadedName: 'link' + index, name: 'Test' }, fontSize: 12, fontMatrix: [0.001], charSpacing: 0, wordSpacing: 0, textHScale: 1, fontDirection: 1, x: 0, y: 0 };
+    const adv = g => (typeof g === 'number' ? -g * 12 / 1000 : g.width * 0.012);
+    let at = 0;
+    return parts.map(part => {
+      if (!goOn) cur.x = at;
+      at += part.length * 6;
+      const list = [...part].map(glyph);
+      const r = hook({ current: cur }, list);
+      const gl = r ? r.glyphs : list, scl = r ? r.scale : 1;
+      let lead = 0;
+      for (const g of gl) { if (typeof g !== 'number' && !g.isSpace) break; lead += adv(g); }
+      const x = cur.x + lead * scl;
+      cur.x += gl.reduce((w, g) => w + adv(g), 0) * scl;
+      return Math.round(x * 100) / 100;
+    });
+  };
+  const placed = await starts(10, false), goingOn = await starts(11, true);
+  check('a run going on from the one before: the link where it would be placed', goingOn, placed);
+}
+
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

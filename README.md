@@ -384,7 +384,11 @@ the piece where it changes, also when that is one of the line's later pieces;
 the letters such a font lacks ("ä", "ü") are its own accent over its own
 letter, as LaTeX sets them. An accent drawn on its own takes no room in its line
 (LaTeX's default font sets the letter under it where the accent began), so
-dropping it moves nothing after it (`dev/pdf/latex-cm.pdf`). Paragraphs there keep their line spacing, and a
+dropping it moves nothing after it (`dev/pdf/latex-cm.pdf`). A run the PDF
+draws on from where the one before it ended (pdfTeX does after a colour change,
+such as a link's "2.7" in "Gleichung (2.7)") starts where the PDF had it, not
+where a shorter or longer word before it left it, so it does not slide over the
+brackets around it. Paragraphs there keep their line spacing, and a
 new one starts where a line is indented after one that ended short
 (`dev/pdf/latex.pdf`, from `latex.tex`).
 
