@@ -224,9 +224,10 @@ at three levels, each reverting anything already changed:
   that sentence only, so a single explaining line in an ordinary article is safe.
 - **Word**: a word in quotes («Velo»), or inside `q`/`cite`/`dfn` with at most
   three words, is being named rather than used. Italics (`em`, `i`) name a word
-  only where something says so: quotation marks around them, a naming word
-  beside them ("sagt man *Velo*", "das Wort *Velo*", "*Spital* heisst …"), or a
-  list of them ("*Velo*, *Trottoir* und *Glace*"). Otherwise they only stress it
+  only where something says so: quotation marks around them, a naming word up
+  to three words before them or a few after ("sagt man *Velo*", "die Zürcher
+  nennen es *Velo*", "*Spital* heisst …", "*Trottoir* ist das Schweizer Wort"),
+  or a list of them ("*Velo*, *Trottoir* und *Glace*"). Otherwise they only stress it
   ("ein neues *Velo*"), and it is converted with its sentence. A word is also
   left alone when the other spelling appears nearby, since the text is
   comparing them.

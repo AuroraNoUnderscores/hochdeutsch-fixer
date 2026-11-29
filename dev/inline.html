@@ -25,6 +25,7 @@
 <input id="v" type="submit" value="Offerte anfordern">
 <input id="w" value="Mein Velo">
 <a id="x" href="#" title="Zum Velo-Shop">Shop</a>
+<span id="y" title="Wir zügeln am Samstag nach Bern">Umzug</span>
 <p id="m">Wir zügeln am Samstag <a href="#">nach Bern</a>, weil es dort schöner ist.</p>
 </div>
 <!-- words named, each paragraph its own block (long enough to be its own context) -->
@@ -32,6 +33,8 @@
 <p id="r"><em>Velo</em>, <em>Trottoir</em> und <em>Glace</em> sieht man bei uns im Quartier an jeder Ecke.</p>
 <p id="s">Auf dem alten Schild beim Eingang steht „<i>Velo</i>“ in grossen roten Buchstaben.</p>
 <p id="t"><i>Spital</i> heisst bei uns das grosse Haus am See, in dem die Kranken liegen.</p>
+<p id="t2">Die Leute in Zürich nennen es <i>Velo</i>, und wir fahren jeden Tag damit zur Arbeit.</p>
+<p id="t3"><i>Trottoir</i> ist im Dialekt der Weg neben der Strasse, auf dem man zu Fuss geht.</p>
 </div>
 <pre id="result" style="margin-top:1em"></pre>
 
@@ -102,11 +105,14 @@
     check('a list of words in italics names them', inner('r', 'em'), 'Velo|Trottoir|Glace');
     check('a word in quotation marks and italics is named', inner('s', 'i'), 'Velo');
     check('a word in italics that "heisst" something is named', inner('t', 'i'), 'Spital');
+    check('a naming word a few words before the italics', inner('t2', 'i'), 'Velo');
+    check('a naming word a few words after the italics', inner('t3', 'i'), 'Trottoir');
     // what the reader sees in attributes
     check('a placeholder', $('u').getAttribute('placeholder'), 'Fahrrad suchen');
     check('a button written as its value', $('v').value, 'Angebot anfordern');
     check('a field\'s own value is left alone', $('w').value, 'Mein Velo');
     check('a tooltip', $('x').title, 'Zum Fahrrad-Shop');
+    check('the model decides in a tooltip too', $('y').title, 'Wir ziehen am Samstag nach Bern um');
 
     // highlights lie on the changed words, also across the link
     const marked = [...(CSS.highlights?.get('hd-changed') || [])].map(r => r.toString().trim());
@@ -124,14 +130,20 @@
     getSelection().removeAllRanges();
 
     // the page changes a node of a converted sentence: converted again from what it wrote
+    const status = () => messages.map(fn => fn('hd-status')).find(Boolean).then(s => s.count);
+    const before = await status();
     $('a').firstChild.nodeValue = 'Eine ';
+    $('x').title = 'Zum Velo-Laden';
     await new Promise(r => setTimeout(r, 300));
     check('a node the page rewrote: the sentence again', text('a'), 'Ein Angebot ist verbindlich und gilt bis Ende des Monats.');
+    check('a tooltip the page rewrote', $('x').title, 'Zum Fahrrad-Laden');
+    check('…and the changes are counted once', await status(), before);
 
     // switched off: every element exactly as the site wrote it
     window.__set({ enabled: false });
     await new Promise(r => setTimeout(r, 300));
     window.__before.a = window.__before.a.replace('Die ', 'Eine ');
+    window.__before.x = window.__before.x.replace('Zum Velo-Shop', 'Zum Velo-Laden');
     const back = Object.entries(window.__before).filter(([id]) => id !== 'result').every(([id, html]) => $(id).outerHTML === html);
     check('switched off: the page as the site wrote it', back, true);
     log(fail ? `${fail} failed` : 'all passed');

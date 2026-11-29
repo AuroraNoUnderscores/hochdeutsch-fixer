@@ -378,8 +378,11 @@
   // Schweiz sagt man Velo", is left alone by engine.js anyway.)
   const MENTION = 'q,cite,dfn,abbr,var';
   const ITALIC = 'em,i';
-  const NAMING_BEFORE = /(?:\b(?:sagt|sagen|sagte|sagten|heisst|heißt|hiess|hieß|nennt|nennen|nannte|schreibt|schreiben|spricht|sprechen|statt|anstatt|anstelle|Wort|Wörter|Worte|Begriff|Begriffe|Ausdruck|Ausdrücke|Bezeichnung|Helvetismus|Helvetismen)\b(?:\s+(?:man|die|der|das|dem|den|von|auch|eher|lieber|nur|oft|meist))*|[„“"«»‹›‚‘])\s*[:,]?\s*$/iu;
-  const NAMING_AFTER = /^(?:[“”"»«‹›‘’]|\s*[,:]?\s*(?:heisst|heißt|bedeutet|meint|sagt man|nennt man|ist (?:ein |das )?(?:Helvetismus|schweizerisch|Schweizerdeutsch))\b|\s*[(=])/iu;
+  // (a naming word up to three words before them, or a few words after them:
+  // "die Zürcher nennen es <i>Velo</i>", "<i>Velo</i> ist das Schweizer Wort")
+  const NAMING = 'sagt|sagen|sagte|sagten|heisst|heißt|heissen|heißen|hiess|hieß|hiessen|hießen|nennt|nennen|nannte|nannten|schreibt|schreiben|schrieb|spricht|sprechen|sprach|statt|anstatt|anstelle|Wort|Wörter|Worte|Begriff|Begriffe|Ausdruck|Ausdrücke|Bezeichnung|Bezeichnungen|Helvetismus|Helvetismen';
+  const NAMING_BEFORE = new RegExp(`(?:\\b(?:${NAMING})\\b(?:[\\s,:]+[^\\s.!?]+){0,3}|[„“"«»‹›‚‘])[\\s,:]*$`, 'iu');
+  const NAMING_AFTER = new RegExp(`^(?:[“”"»«‹›‘’]|\\s*[(=]|[^.!?]{0,40}?\\b(?:heisst|heißt|heissen|heißen|bedeutet|meint|sagt man|nennt man|Wort|Wörter|Begriff|Ausdruck|Bezeichnung|Helvetismus|Helvetismen|schweizerisch|Schweizerdeutsch|Mundart|Dialekt)\\b)`, 'iu');
   const LIST = /^\s*(?:,|und|oder|bzw\.|sowie|\/)\s*$/;
   const words = el => el.textContent.trim().split(/\s+/).length;
   const named = new WeakMap();
@@ -629,6 +632,10 @@
     if (prev && prev.nodes.length === nodes.length && nodes.every((n, i) => prev.nodes[i] === n) && current(prev)) return;   // as it was
     const origs = nodes.map(origText);
     const orig = origs.join('');
+    // earlier runs this one takes the place of: their changes no longer count
+    const replaced = [...new Set(nodes.map(n => originals.get(n)).filter(Boolean))].filter(o => o.nodes.every(n => nodes.includes(n)));
+    for (const o of replaced) count -= o.counted;
+    if (replaced.length) report();
     const info = blockInfo(nodes[0]);
     // Text already in German spelling keeps its ss and its German words.
     const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
@@ -673,17 +680,27 @@
     if (pumping || !llm) return;
     pumping = true;
     while (queue.length && active && llm) {
-      const { run, pieces, fixed } = queue.shift();
-      if (!current(run)) continue;             // page moved on
+      const { run, attr, pieces, fixed } = queue.shift();
+      const live = () => (attr ? attrs.get(attr.el)?.get(attr.name) === attr.rec && attr.el.getAttribute(attr.name) === attr.rec.conv : current(run));
+      if (!live()) continue;                   // page moved on
       let moved = false;
       try {
         // ranked: the model answered for this text (not loaded yet, or the
         // background gone, and the rules' picks stand)
         moved = await E.resolve(pieces, jobs => browser.runtime.sendMessage({ type: 'rank', jobs })
-          .then(picks => { if (picks) run.ranked = true; return picks; }));
+          .then(picks => { if (picks && run) run.ranked = true; return picks; }));
       } catch { /* background not available */ }
       if (!moved || !active) { report(); continue; }   // names the model kept still count for the list
-      if (!current(run)) continue;
+      if (!live()) continue;
+      if (attr) {
+        const now = fixed + E.countChoices(pieces);
+        count += now - attr.rec.counted;
+        attr.rec.counted = now;
+        attr.rec.conv = E.renderPieces(pieces);
+        attr.el.setAttribute(attr.name, attr.rec.conv);
+        report();
+        continue;
+      }
       const text = E.renderPieces(pieces);
       const convs = spread(run, text);
       if (!convs) continue;
@@ -707,7 +724,7 @@
   const attrs = new Map();       // element -> Map(attribute -> { orig, conv, counted })
   const shownAttr = (el, name) => name === 'title' || (name === 'placeholder' ? /^(?:INPUT|TEXTAREA)$/.test(el.tagName)
     : name === 'value' && el.tagName === 'INPUT' && /^(?:submit|button|reset)$/i.test(el.type));
-  async function fixAttr(el, name) {
+  function fixAttr(el, name) {
     if (!active || !shownAttr(el, name) || !el.hasAttribute(name)) return;
     const value = el.getAttribute(name), old = attrs.get(el)?.get(name);
     if (old && value === old.conv) return;             // our own write
@@ -716,27 +733,18 @@
     const info = blockInfo({ parentElement: el });
     const r = E.convert(value, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
     const choices = r.pieces.some(p => typeof p === 'object');
+    if (old) { count -= old.counted; report(); }      // the page wrote it anew
     if (!r.changes && !choices) { attrs.get(el)?.delete(name); return; }
     const rec = { orig: value, conv: r.changes ? r.text : value, counted: r.changes };
     (attrs.get(el) || attrs.set(el, new Map()).get(el)).set(name, rec);
     if (r.changes) { el.setAttribute(name, rec.conv); count += r.changes; report(); }
-    if (!choices || !llm) return;
-    try {
-      const moved = await E.resolve(r.pieces, jobs => browser.runtime.sendMessage({ type: 'rank', jobs }));
-      if (!moved || !active || attrs.get(el)?.get(name) !== rec || el.getAttribute(name) !== rec.conv) return;
-      const now = r.fixed + E.countChoices(r.pieces);
-      count += now - rec.counted;
-      rec.counted = now;
-      rec.conv = E.renderPieces(r.pieces);
-      el.setAttribute(name, rec.conv);
-      report();
-    } catch { /* background not available: the rules' picks stand */ }
+    // the model's part after the page's text: a page may have a tooltip on every link
+    if (choices && llm) { queue.push({ attr: { el, name, rec }, pieces: r.pieces, fixed: r.fixed }); pump(); }
   }
 
   function walk(root) {
     if (root.nodeType === Node.TEXT_NODE) return fix(root);
     if (root.nodeType !== Node.ELEMENT_NODE) return;
-    for (const el of [root, ...root.querySelectorAll(ATTR_SEL)]) if (el.matches(ATTR_SEL)) for (const name of ATTRS) fixAttr(el, name);
     const done = new Set();
     const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let n; (n = tw.nextNode());) {
@@ -745,6 +753,7 @@
       done.add(r);
       for (const run of runsIn(r)) convert(run);
     }
+    for (const el of [root, ...root.querySelectorAll(ATTR_SEL)]) if (el.matches(ATTR_SEL)) for (const name of ATTRS) fixAttr(el, name);
   }
 
   // A whole page about language (a spelling blog, a dictionary entry) is left
