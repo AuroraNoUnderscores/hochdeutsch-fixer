@@ -4,6 +4,7 @@
 <title>Across inline elements</title>
 <style>nav a { margin-right: 1em } .blockish { display: block }</style>
 <body>
+<div id="main">
 <p id="a">Die <a href="#">Offerte</a> ist verbindlich und gilt bis Ende Monat.</p>
 <p id="b">Der <b>Entscheid</b> fällt morgen, und er ist endgültig.</p>
 <p id="c">Wir fahren mit dem <a href="#">Velo</a> auf das <span>Trottoir</span> beim Bahnhof.</p>
@@ -18,7 +19,20 @@
 <p id="l">Grüezi, das Velo steht auf dem Trottoir.</p>
 <p id="n">Weitere Informationen finden Sie in der <a href="#">Offerte</a>.</p>
 <p id="o">Im <a href="#">Spital</a>, im <a href="#">Estrich</a> und auf dem <a href="#">Trottoir</a> ist es ruhig.</p>
+<p id="p">Wir haben ein neues <em>Velo</em> gekauft.</p>
+<p id="q">Ein <i>sehr</i> grosser <b>Entscheid</b> für die ganze Familie.</p>
+<input id="u" placeholder="Velo suchen">
+<input id="v" type="submit" value="Offerte anfordern">
+<input id="w" value="Mein Velo">
+<a id="x" href="#" title="Zum Velo-Shop">Shop</a>
 <p id="m">Wir zügeln am Samstag <a href="#">nach Bern</a>, weil es dort schöner ist.</p>
+</div>
+<!-- words named, each paragraph its own block (long enough to be its own context) -->
+<div id="names">
+<p id="r"><em>Velo</em>, <em>Trottoir</em> und <em>Glace</em> sieht man bei uns im Quartier an jeder Ecke.</p>
+<p id="s">Auf dem alten Schild beim Eingang steht „<i>Velo</i>“ in grossen roten Buchstaben.</p>
+<p id="t"><i>Spital</i> heisst bei uns das grosse Haus am See, in dem die Kranken liegen.</p>
+</div>
 <pre id="result" style="margin-top:1em"></pre>
 
 <script>
@@ -35,7 +49,7 @@
     storage: { local: { get: async () => settings, set: async () => {} }, onChanged: { addListener: fn => listeners.push(fn) } },
     runtime: { onMessage: { addListener: fn => messages.push(fn) }, sendMessage: async msg => (msg?.type === 'rank' ? rank(msg.jobs) : null) },
   };
-  window.__before = Object.fromEntries([...document.querySelectorAll('body > [id]')].map(e => [e.id, e.innerHTML]));
+  window.__before = Object.fromEntries([...document.querySelectorAll('#main > [id], #names > [id]')].map(e => [e.id, e.outerHTML]));
 </script>
 <script src="../dictionary.js"></script>
 <script src="../morph.js"></script>
@@ -82,6 +96,18 @@
     check('a line break ends the run', inner('k', 'a'), 'Angebot');
     check('a paragraph of one text node as before', text('l'), 'Guten Tag, das Fahrrad steht auf dem Bürgersteig.');
 
+    // italics that stress a word are converted; italics that name one are not
+    check('a stressed word in italics is converted', text('p'), 'Wir haben ein neues Fahrrad gekauft.');
+    check('stress in a sentence does not split it', text('q'), 'Eine sehr große Entscheidung für die ganze Familie.');
+    check('a list of words in italics names them', inner('r', 'em'), 'Velo|Trottoir|Glace');
+    check('a word in quotation marks and italics is named', inner('s', 'i'), 'Velo');
+    check('a word in italics that "heisst" something is named', inner('t', 'i'), 'Spital');
+    // what the reader sees in attributes
+    check('a placeholder', $('u').getAttribute('placeholder'), 'Fahrrad suchen');
+    check('a button written as its value', $('v').value, 'Angebot anfordern');
+    check('a field\'s own value is left alone', $('w').value, 'Mein Velo');
+    check('a tooltip', $('x').title, 'Zum Fahrrad-Shop');
+
     // highlights lie on the changed words, also across the link
     const marked = [...(CSS.highlights?.get('hd-changed') || [])].map(r => r.toString().trim());
     check('highlights: the article and the noun in the link', ['Das', 'Angebot'].every(w => marked.includes(w)), true);
@@ -106,7 +132,7 @@
     window.__set({ enabled: false });
     await new Promise(r => setTimeout(r, 300));
     window.__before.a = window.__before.a.replace('Die ', 'Eine ');
-    const back = Object.entries(window.__before).filter(([id]) => id !== 'result').every(([id, html]) => $(id).innerHTML === html);
+    const back = Object.entries(window.__before).filter(([id]) => id !== 'result').every(([id, html]) => $(id).outerHTML === html);
     check('switched off: the page as the site wrote it', back, true);
     log(fail ? `${fail} failed` : 'all passed');
     document.title = fail ? 'FAIL' : 'PASS';

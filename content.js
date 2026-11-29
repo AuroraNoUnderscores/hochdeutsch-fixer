@@ -149,6 +149,13 @@
       }
       for (const [, , word] of namesOf(rec)) names.set(word, (names.get(word) || 0) + 1);
     }
+    for (const [el, map] of attrs) for (const [name, rec] of map) {
+      if (el.getAttribute(name) !== rec.conv) continue;
+      for (const [, , from, to] of changesOf(rec)) {
+        const k = from + '\0' + to;
+        changes.set(k, (changes.get(k) || 0) + 1);
+      }
+    }
     const top = (m, n) => [...m].sort((p, q) => q[1] - p[1]).slice(0, n);
     return {
       changes: top(changes, 300).map(([k, n]) => [...k.split('\0'), n]),
@@ -361,9 +368,47 @@
   }
 
   const SKIP = 'script,style,noscript,textarea,input,select,code,pre,kbd,samp,[contenteditable=""],[contenteditable="true"]';
-  // Italics, quotes and definition markup around a word or two name the word
-  // rather than use it: "in der Schweiz sagt man <em>Velo</em>".
-  const MENTION = 'em,i,q,cite,dfn,abbr,var';
+  // Quotes, definitions, titles, abbreviations and variables around a word or
+  // two name it rather than use it. Italics only do where something says so:
+  // quotation marks around them, a naming word beside them ("sagt man
+  // <em>Velo</em>", "<i>Velo</i> heisst …"), or a list of them ("<em>Velo</em>,
+  // <em>Trottoir</em> und <em>Glace</em>"). Otherwise they stress a word ("ein
+  // neues <em>Velo</em>", "ein <i>sehr</i> grosser Entscheid"), which is
+  // converted with the sentence around it. (A sentence about words, "in der
+  // Schweiz sagt man Velo", is left alone by engine.js anyway.)
+  const MENTION = 'q,cite,dfn,abbr,var';
+  const ITALIC = 'em,i';
+  const NAMING_BEFORE = /(?:\b(?:sagt|sagen|sagte|sagten|heisst|heißt|hiess|hieß|nennt|nennen|nannte|schreibt|schreiben|spricht|sprechen|statt|anstatt|anstelle|Wort|Wörter|Worte|Begriff|Begriffe|Ausdruck|Ausdrücke|Bezeichnung|Helvetismus|Helvetismen)\b(?:\s+(?:man|die|der|das|dem|den|von|auch|eher|lieber|nur|oft|meist))*|[„“"«»‹›‚‘])\s*[:,]?\s*$/iu;
+  const NAMING_AFTER = /^(?:[“”"»«‹›‘’]|\s*[,:]?\s*(?:heisst|heißt|bedeutet|meint|sagt man|nennt man|ist (?:ein |das )?(?:Helvetismus|schweizerisch|Schweizerdeutsch))\b|\s*[(=])/iu;
+  const LIST = /^\s*(?:,|und|oder|bzw\.|sowie|\/)\s*$/;
+  const words = el => el.textContent.trim().split(/\s+/).length;
+  const named = new WeakMap();
+  function namesWord(el) {
+    let v = named.get(el);
+    if (v !== undefined) return v;
+    const block = el.parentElement?.closest(BLOCK) || el.parentElement;
+    let before = '', after = '';
+    if (block) {
+      const r = document.createRange();
+      r.selectNodeContents(block); r.setEndBefore(el); before = r.toString().slice(-60);
+      r.selectNodeContents(block); r.setStartAfter(el); after = r.toString().slice(0, 60);
+    }
+    // another short italic next to it, only a comma or "und" between them
+    const listed = (from, step, other) => {
+      let between = '';
+      for (let n = from[step]; n && n !== other; n = n[step]) {
+        if (n.nodeType === Node.ELEMENT_NODE) return false;
+        if (n.nodeType === Node.TEXT_NODE) between += n.nodeValue;
+      }
+      return LIST.test(between);
+    };
+    const prev = el.previousElementSibling, next = el.nextElementSibling;
+    const short = e => e?.matches(ITALIC) && words(e) <= 3;
+    v = NAMING_BEFORE.test(before) || NAMING_AFTER.test(after)
+      || (short(prev) && listed(el, 'previousSibling', prev)) || (short(next) && listed(el, 'nextSibling', next));
+    named.set(el, v);
+    return v;
+  }
   const BLOCK = 'p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,figcaption,dd,dt,section,article,main,div,body';
   const blocks = new WeakMap();
   const taggedGerman = new WeakMap();   // element with a lang of its own: reads German?
@@ -448,7 +493,13 @@
     const el = node.parentElement;
     if (!el || el.isContentEditable || el.closest(SKIP)) return false;
     const mention = el.closest(MENTION);
-    if (mention && mention.textContent.trim().split(/\s+/).length <= 3) return false;
+    if (mention && words(mention) <= 3) return false;
+    const italic = el.closest(ITALIC);
+    if (italic && words(italic) <= 3 && namesWord(italic)) return false;
+    return inGerman(el, node);
+  }
+
+  function inGerman(el, node) {
     // A page's lang is often its interface language, not the text's: webmail
     // shows German mail inside lang="en". So German-looking text counts too.
     const tagged = el.closest('[lang]');
@@ -647,9 +698,45 @@
     pumping = false;
   }
 
+  // ---------- text in attributes the reader sees ----------
+  // A search box's placeholder ("Velo suchen …"), a button's label written as
+  // its value, a tooltip: converted like text (rules, then the model), and put
+  // back when switched off. Not what someone typed into a field, nor alt text.
+  const ATTRS = ['placeholder', 'title', 'value'];
+  const ATTR_SEL = '[placeholder],[title],input[value]';
+  const attrs = new Map();       // element -> Map(attribute -> { orig, conv, counted })
+  const shownAttr = (el, name) => name === 'title' || (name === 'placeholder' ? /^(?:INPUT|TEXTAREA)$/.test(el.tagName)
+    : name === 'value' && el.tagName === 'INPUT' && /^(?:submit|button|reset)$/i.test(el.type));
+  async function fixAttr(el, name) {
+    if (!active || !shownAttr(el, name) || !el.hasAttribute(name)) return;
+    const value = el.getAttribute(name), old = attrs.get(el)?.get(name);
+    if (old && value === old.conv) return;             // our own write
+    if (!value.trim() || el.isContentEditable || el.closest('script,style,noscript,template,code,pre,kbd,samp,svg,math')) return;
+    if (!inGerman(el, { parentElement: el })) return;
+    const info = blockInfo({ parentElement: el });
+    const r = E.convert(value, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
+    const choices = r.pieces.some(p => typeof p === 'object');
+    if (!r.changes && !choices) { attrs.get(el)?.delete(name); return; }
+    const rec = { orig: value, conv: r.changes ? r.text : value, counted: r.changes };
+    (attrs.get(el) || attrs.set(el, new Map()).get(el)).set(name, rec);
+    if (r.changes) { el.setAttribute(name, rec.conv); count += r.changes; report(); }
+    if (!choices || !llm) return;
+    try {
+      const moved = await E.resolve(r.pieces, jobs => browser.runtime.sendMessage({ type: 'rank', jobs }));
+      if (!moved || !active || attrs.get(el)?.get(name) !== rec || el.getAttribute(name) !== rec.conv) return;
+      const now = r.fixed + E.countChoices(r.pieces);
+      count += now - rec.counted;
+      rec.counted = now;
+      rec.conv = E.renderPieces(r.pieces);
+      el.setAttribute(name, rec.conv);
+      report();
+    } catch { /* background not available: the rules' picks stand */ }
+  }
+
   function walk(root) {
     if (root.nodeType === Node.TEXT_NODE) return fix(root);
     if (root.nodeType !== Node.ELEMENT_NODE) return;
+    for (const el of [root, ...root.querySelectorAll(ATTR_SEL)]) if (el.matches(ATTR_SEL)) for (const name of ATTRS) fixAttr(el, name);
     const done = new Set();
     const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let n; (n = tw.nextNode());) {
@@ -692,10 +779,11 @@
     observer = new MutationObserver(muts => {
       for (const m of muts) {
         if (m.type === 'characterData') fix(m.target);
+        else if (m.type === 'attributes') fixAttr(m.target, m.attributeName);
         else m.addedNodes.forEach(walk);
       }
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
     report();
   }
 
@@ -705,6 +793,8 @@
     queue.length = 0;
     for (const [node, run] of originals) if (shows(run, node)) node.nodeValue = run.origs[run.nodes.indexOf(node)];
     originals.clear();
+    for (const [el, map] of attrs) for (const [name, rec] of map) if (el.getAttribute(name) === rec.conv) el.setAttribute(name, rec.orig);
+    attrs.clear();
     count = 0;
     report();
   }

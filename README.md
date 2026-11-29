@@ -222,9 +222,14 @@ at three levels, each reverting anything already changed:
 - **Block**: a strong cue, two clear cues, or one with a weak cue beside it.
 - **Sentence**: one cue (das Wort, Mehrzahl, sagt man, Aussprache …) suppresses
   that sentence only, so a single explaining line in an ordinary article is safe.
-- **Word**: a word in quotes («Velo»), or inside `em`/`i`/`q`/`cite`/`dfn` with
-  at most three words, is being named rather than used. A word is also left alone
-  when the other spelling appears nearby, since the text is comparing them.
+- **Word**: a word in quotes («Velo»), or inside `q`/`cite`/`dfn` with at most
+  three words, is being named rather than used. Italics (`em`, `i`) name a word
+  only where something says so: quotation marks around them, a naming word
+  beside them ("sagt man *Velo*", "das Wort *Velo*", "*Spital* heisst …"), or a
+  list of them ("*Velo*, *Trottoir* und *Glace*"). Otherwise they only stress it
+  ("ein neues *Velo*"), and it is converted with its sentence. A word is also
+  left alone when the other spelling appears nearby, since the text is
+  comparing them.
 
 ### What the general model is for
 
@@ -542,7 +547,8 @@ browser may cache scripts between edits, so reload hard):
 - `dev/page.html` — the real content script on a page, with the extension API stubbed.
 - `dev/inline.html` — sentences through links and bold words: each element keeps
   its own part of the converted text; highlights, hover, reporting and switching
-  off across them (model stubbed).
+  off across them; italics that stress a word and italics that name one;
+  placeholders, button values and tooltips (model stubbed).
 - `dev/languages.html` — the real content script, rules only, on a page mixing
   German, English, French and Italian with no `lang` to go by.
 - `dev/changes.html` — the changed-words list, the highlights and the card shown on hover, end to end.
@@ -575,7 +581,13 @@ browser may cache scripts between edits, so reload hard):
   opt-in (`match_about_blank`, and `match_origin_as_fallback` on Chromium),
   without which a browser injects nothing there. The popup adds up every frame
   in the tab and says how many frames changed something.
-- Only the text you can see is changed; inputs and code blocks are left alone.
+- Only the text you can see is changed: the page's text, and the attributes a
+  reader sees (a search box's placeholder, a button written as
+  `<input type="submit" value="…">`, a tooltip's `title`). What is typed into a
+  field, code blocks and alt text are left alone.
+- Text inside web components' own shadow DOM (their built-in labels) is not
+  reached; what a page puts into them through slots is ordinary page text and is
+  converted.
 - Language: see *Which language* above. Text under `lang="de"` is always
   processed (sentences in another language inside it are still left alone);
   elsewhere — including a German email inside an English webmail interface,
@@ -594,9 +606,6 @@ browser may cache scripts between edits, so reload hard):
   agree with the noun are re-inflected ("verbindliche Offerte" → "verbindliches
   Angebot"), and the model may keep them as they were; a noun whose own form shows
   the genitive keeps it ("Umschreibung Führerausweises" → "Führerscheins").
-- A word set off as a mention splits its sentence there, also when it is only
-  emphasis: in "Ein <i>sehr</i> grosser <b>Entscheid</b>" the article before the
-  "sehr" stays "Ein".
 - Vocabulary is a list. On 300 random .ch sentences containing a dictionary word,
   the remaining misses were mostly names the model did not recognise (a café
   called "Kafi Franz", "STAR Coiffeur") and Swiss words not in the list.
