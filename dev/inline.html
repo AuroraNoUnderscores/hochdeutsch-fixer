@@ -19,6 +19,7 @@
 <p id="k">Die <a href="#">Offerte</a><br>ist verbindlich.</p>
 <p id="l">Grüezi, das Velo steht auf dem Trottoir.</p>
 <p id="n">Weitere Informationen finden Sie in der <a href="#">Offerte</a>.</p>
+<p id="n2">Weitere Informationen finden Sie <a href="#">in der</a> <b>Offerte</b>.</p>
 <p id="o">Im <a href="#">Spital</a>, im <a href="#">Estrich</a> und auf dem <a href="#">Trottoir</a> ist es ruhig.</p>
 <p id="p">Wir haben ein neues <em>Velo</em> gekauft.</p>
 <p id="q">Ein <i>sehr</i> grosser <b>Entscheid</b> für die ganze Familie.</p>
@@ -30,6 +31,16 @@
 <span id="y" title="Wir zügeln am Samstag nach Bern">Umzug</span>
 <p id="m">Wir zügeln am Samstag <a href="#">nach Bern</a>, weil es dort schöner ist.</p>
 <p id="z">Wir stellen das <a href="#">Velo</a> heute Abend <b>auf das Trottoir</b> beim Bahnhof.</p>
+<p id="z2">Die <a href="#">Offerte</a> ist noch offen.</p>
+<p id="z3">Das <a href="#">Velo</a> steht draussen.</p>
+<p id="z4">Die <a href="#">Offerte</a> gilt noch.</p>
+</div>
+<!-- stressed italics in ordinary prose (separate block so "bedeutet" stays out of #main) -->
+<div id="stress">
+<p id="p2">Statt dem <i>Velo</i> nahm er heute Morgen den Bus zur Arbeit.</p>
+<p id="p3">Er schreibt seinem <i>Mami</i> jeden Sonntag einen langen Brief.</p>
+<p id="p4">Das <i>Velo</i> bedeutet mir seit Jahren sehr viel im Alltag.</p>
+<p id="p5">Ein <i>neues</i> Velo (mit Licht) steht draussen vor dem Haus.</p>
 </div>
 <!-- words named, each paragraph its own block (long enough to be its own context) -->
 <div id="names">
@@ -39,6 +50,8 @@
 <p id="t2">Die Leute in Zürich nennen es <i>Velo</i>, und wir fahren jeden Tag damit zur Arbeit.</p>
 <p id="t4">Früher hieß <i>Velo</i> bei uns das Ding mit zwei Rädern und einem Sattel.</p>
 <p id="t3"><i>Trottoir</i> ist im Dialekt der Weg neben der Strasse, auf dem man zu Fuss geht.</p>
+<p id="t5">Im Norden hört man meistens Fahrrad statt <i>Velo</i> auf der Strasse.</p>
+<p id="t6">In der Liste steht <i>Velo</i> = Fahrrad neben vielen anderen Wörtern.</p>
 </div>
 <pre id="result" style="margin-top:1em"></pre>
 
@@ -48,15 +61,18 @@
   // part of the text. The model is stubbed too: it moves "zügeln"'s particle
   // to the clause end (as the real one does, dev/changes.html) and leaves
   // every other choice to the rules.
-  const listeners = [], messages = [];
+  const listeners = [], messages = [], rankedTexts = [];
   let settings = { mode: 'neutral', llm: true, highlight: true };
-  const rank = jobs => jobs.map(j => (j.opts?.[0]?.startsWith('zügeln') ? j.opts.length - 1 : null));
+  const rank = jobs => {
+    for (const j of jobs) if (j.type === 'eszett' && j.text) rankedTexts.push(j.text);
+    return jobs.map(j => (j.opts?.[0]?.startsWith('zügeln') ? j.opts.length - 1 : null));
+  };
   window.__set = s => { settings = { ...settings, ...s }; listeners.forEach(fn => fn()); };
   window.browser = {
     storage: { local: { get: async () => settings, set: async () => {} }, onChanged: { addListener: fn => listeners.push(fn) } },
     runtime: { onMessage: { addListener: fn => messages.push(fn) }, sendMessage: async msg => (msg?.type === 'rank' ? rank(msg.jobs) : null) },
   };
-  window.__before = Object.fromEntries([...document.querySelectorAll('#main > [id], #names > [id]')].map(e => [e.id, e.outerHTML]));
+  window.__before = Object.fromEntries([...document.querySelectorAll('#main > [id], #stress > [id], #names > [id]')].map(e => [e.id, e.outerHTML]));
 </script>
 <script src="../dictionary.js"></script>
 <script src="../morph.js"></script>
@@ -91,6 +107,7 @@
     check('the model moves a particle past a link', text('m'), 'Wir ziehen am Samstag nach Bern um, weil es dort schöner ist.');
     check('…and it goes after the link, not into it', inner('m', 'a'), 'nach Bern');
     check('words that merge ("in der" → "im") leave the noun in its link', $('n').innerHTML.replace(/ href="[^"]*"/g, ''), 'Weitere Informationen finden Sie im <a>Angebot</a>.');
+    check('space between two inline elements stays outside both when words merge', $('n2').innerHTML.replace(/ href="[^"]*"/g, ''), 'Weitere Informationen finden Sie <a>im</a> <b>Angebot</b>.');
     check('a preposition that changes ("im" → "auf dem") stays out of the link', $('o').innerHTML.replace(/ href="[^"]*"/g, ''),
       'Im <a>Krankenhaus</a>, auf dem <a>Dachboden</a> und auf dem <a>Bürgersteig</a> ist es ruhig.');
     check('a footnote mark is not part of the word', text('e'), 'Das Fahrrad1 steht seit gestern beim Bahnhof.');
@@ -103,15 +120,26 @@
     check('a line break ends the run', inner('k', 'a'), 'Angebot');
     check('a paragraph of one text node as before', text('l'), 'Guten Tag, das Fahrrad steht auf dem Bürgersteig.');
 
+    // visible runs are sent to the model in top-to-bottom order
+    const idxA = rankedTexts.findIndex(t => t.startsWith('Die Offerte ist verbindlich'));
+    const idxB = rankedTexts.findIndex(t => t.startsWith('Der Entscheid fällt morgen'));
+    check('visible runs are queued top-to-bottom', idxA >= 0 && idxB > idxA, true);
+
     // italics that stress a word are converted; italics that name one are not
     check('a stressed word in italics is converted', text('p'), 'Wir haben ein neues Fahrrad gekauft.');
     check('stress in a sentence does not split it', text('q'), 'Eine sehr große Entscheidung für die ganze Familie.');
+    check('"Statt dem <i>Velo</i>" stresses rather than names', inner('p2', 'i'), 'Fahrrad');
+    check('"schreibt seinem <i>Mami</i>" stresses rather than names', inner('p3', 'i'), 'Mama');
+    check('"Das <i>Velo</i> bedeutet mir viel" stresses rather than names', inner('p4', 'i'), 'Fahrrad');
+    check('parenthesis after italic does not make it a mention', text('p5'), 'Ein neues Fahrrad (mit Licht) steht draußen vor dem Haus.');
     check('a list of words in italics names them', inner('r', 'em'), 'Velo|Trottoir|Glace');
     check('a word in quotation marks and italics is named', inner('s', 'i'), 'Velo');
     check('a word in italics that "heisst" something is named', inner('t', 'i'), 'Spital');
     check('a naming word a few words before the italics', inner('t2', 'i'), 'Velo');
     check('a naming word a few words after the italics', inner('t3', 'i'), 'Trottoir');
     check('a naming word that ends in ß ("hieß")', inner('t4', 'i'), 'Velo');
+    check('"statt <i>Velo</i>" directly before bare word is named', inner('t5', 'i'), 'Velo');
+    check('"<i>Velo</i> = Fahrrad" is named', inner('t6', 'i'), 'Velo');
     // what the reader sees in attributes
     check('a placeholder', $('u').getAttribute('placeholder'), 'Fahrrad suchen');
     check('a button written as its value', $('v').value, 'Angebot anfordern');
@@ -158,12 +186,42 @@
     window.__set({ enabled: true }); await new Promise(r => setTimeout(r, 600));
     check('…and its changes counted once (as converted afresh)', split, await status());
 
+    // splitting a run without mutating any text node still splits it and reverts the detached article
+    const z2 = $('z2');
+    z2.insertBefore(Object.assign(document.createElement('div'), { textContent: 'Ad' }), z2.querySelector('a'));
+    await new Promise(r => setTimeout(r, 200));
+    check('splitting without a text edit reverts the detached article', z2.firstChild.nodeValue, 'Die ');
+    check('…and keeps the noun converted', inner('z2', 'a'), 'Angebot');
+
+    // removing a converted paragraph or attribute decrements count (no leak / drift)
+    const beforeRemove = await status();
+    $('z3').remove();
+    delete window.__before.z3;
+    $('x').removeAttribute('title');
+    await new Promise(r => setTimeout(r, 200));
+    check('removing a converted paragraph and tooltip drops their counts', await status(), beforeRemove - 3);
+
+    // clearing a text node inside a multi-node run reverts the surviving article
+    const beforeClear = await status();
+    $('z4').querySelector('a').firstChild.nodeValue = '';
+    await new Promise(r => setTimeout(r, 200));
+    check('clearing a linked noun reverts its article', $('z4').firstChild.nodeValue, 'Die ');
+    check('…and drops its count', await status(), beforeClear - 1);
+
+    // count matches a fresh toggle off and back on
+    const afterDyn = await status();
+    window.__set({ enabled: false }); await new Promise(r => setTimeout(r, 300));
+    window.__set({ enabled: true }); await new Promise(r => setTimeout(r, 600));
+    check('count after splits/removals matches a fresh conversion', afterDyn, await status());
+
     // switched off: every element exactly as the site wrote it
     window.__set({ enabled: false });
     await new Promise(r => setTimeout(r, 300));
     window.__before.a = window.__before.a.replace('Die ', 'Eine ');
-    window.__before.x = window.__before.x.replace('Zum Velo-Shop', 'Zum Velo-Laden');
+    window.__before.x = window.__before.x.replace(' title="Zum Velo-Shop"', '');
     window.__before.z = window.__before.z.replace('Wir stellen das ', 'Ihr stellt das ').replace('</a> heute', '</a><div>Werbung</div> heute');
+    window.__before.z2 = window.__before.z2.replace('<a ', '<div>Ad</div><a ');
+    window.__before.z4 = window.__before.z4.replace('>Offerte<', '><');
     const back = Object.entries(window.__before).filter(([id]) => id !== 'result').every(([id, html]) => $(id).outerHTML === html);
     check('switched off: the page as the site wrote it', back, true);
     window.__set({ enabled: true });              // and on again, to look at

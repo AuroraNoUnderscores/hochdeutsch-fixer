@@ -365,7 +365,7 @@
     if (!m) return null;
     const stem = m[1];
     const plain = stem.replace(/ä/g, 'a').replace(/ö/g, 'o').replace(/ü/g, 'u');
-    if (![stem, plain].some(x => L.german(x) || L.german(fixSS(x)))) return null;
+    if (![stem, plain].some(x => knownPart(x) || knownPart(fixSS(x)))) return null;
     return fixSS(stem) + (/(ch|g)$/.test(stem) ? 'lein' : 'chen');
   }
 
@@ -373,10 +373,18 @@
   // linking s, n, e or en between ("Velo|station", "Velo|weg|netz", "Offert|en|
   // anfrage"); not "Offert|ory" or "Offert|orium", which no German words make.
   const LINK = ['', 's', 'es', 'n', 'en', 'e'];
+  // Common compound tails (especially culinary loanwords on menus) that fall
+  // outside lang_data.js's top-20k German word list or look French/English on
+  // their own ("Poulet|filet", "Rinds|filet", "Rahm|spinat").
+  const COMPOUND_PARTS = new Set((
+    'filet filets keule keulen spinat frikassee medaillon medaillons ragout tatar ' +
+    'mousse fond entrecote entrecôte cordonbleu piccata gyros'
+  ).split(' '));
   // how clearly (log10 odds) a part no list knows must read German
   const RARE_PART = 3;
+  const knownPart = w => L.german(w) || COMPOUND_PARTS.has(w);
   const readsGerman = w => { const r = L.detect(w); return r.lang === 'de' && r.margin >= RARE_PART; };
-  const germanWord = w => L.german(w) || (w.length >= 5 && readsGerman(w));
+  const germanWord = w => knownPart(w) || (w.length >= 5 && readsGerman(w));
   const partCache = new Map();
   function germanPart(rest) {
     if (!L) return true;
@@ -386,7 +394,7 @@
     ok[rest.length] = true;
     for (let i = rest.length - 3; i >= 0; i--)
       for (let j = i + 3; j <= rest.length && !ok[i]; j++) {
-        if (!L.german(rest.slice(i, j))) continue;
+        if (!knownPart(rest.slice(i, j))) continue;
         ok[i] = LINK.some(l => rest.startsWith(l, j) && ok[j + l.length]);
       }
     // a linking element right after the Swiss part ("Offert|en|anfrage"); or a
@@ -490,7 +498,7 @@
       const pred = D.predicative?.[w];
       if (pred && SEIN.test(text.slice(start, tok.at).split(/[,;:]/).pop())) { tok.s = pred; continue; }
       const hit = lookup(t, w);
-      if (hit !== undefined) { tok.s = matchCase(w, hit); if (!(GREETINGS.has(w) && atSentenceStart(text, tok.at))) nameable(tok); continue; }
+      if (hit !== undefined) { tok.s = matchCase(w, hit); if (!(GREETINGS.has(w.toLowerCase()) && atSentenceStart(text, tok.at))) nameable(tok); continue; }
       const v = verb(t, w, text.slice(start, tok.at), text.slice(end, end + 40));
       if (v !== undefined) { if (typeof v === 'string') tok.s = v; else tok.piece = v; continue; }
       if (t.amb.has(w)) {
@@ -531,7 +539,7 @@
   // A greeting opening a sentence is no name, whatever the model makes of it:
   // "Grüezi! Ich habe mein Velo …" was a place to it at 0.89. Inside a name
   // ("Café Grüezi", "Hotel Sali") it comes after another word, and is asked.
-  const GREETINGS = new Set(['Grüezi', 'Grüessech', 'Salü', 'Sali', 'Hoi', 'Servus', 'Merci', 'Adieu', 'Tschau']);
+  const GREETINGS = new Set(['grüezi', 'grüessech', 'salü', 'sali', 'hoi', 'servus', 'merci', 'adieu', 'tschau']);
   function nameable(tok, piece) {
     if (!isUpper(tok.w[0])) return piece;
     if (!piece) {

@@ -37,9 +37,15 @@ jobs:
           fi
 
       - uses: actions/setup-node@v4
-        if: steps.v.outputs.new == 'true'
         with:
           node-version: 22
+
+      - name: Run unit tests
+        run: |
+          node test.js
+          node dev/spread.test.js
+          node dev/pdf/text.test.mjs
+          node dev/pdf/hooks.test.mjs
 
       - name: Sign with Mozilla
         if: steps.v.outputs.new == 'true'

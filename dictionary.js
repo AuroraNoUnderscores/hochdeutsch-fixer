@@ -455,11 +455,11 @@ globalThis.HD_DICT = {
     ['lichtsignal', 'Ampel'], ['abwart', 'Hausmeister'], ['matura', 'Abitur', '^maturand'],
     ['maturitäts', 'Abitur'], ['primarschul', 'Grundschul'], ['schoggi', 'Schokoladen'],
     ['spital', 'Krankenhaus', '^spital(er|ern)$'],
-    ['tram', 'Straßenbahn', '^tram(p|ad|in|on|ez|bahn)'], ['zügel', 'Umzugs', '^zügel(los|ung)|^zügel(test|tet|ten|st|te)$'],
+    ['tram', 'Straßenbahn', '^tram(p|ad|in|on|ez|bahn|way)'], ['zügel', 'Umzugs', '^zügel(los|ung)|^zügel(test|tet|ten|st|te)$'],
     ['rahm', 'Sahne', '^rahm(en|ung)'], ['einstellhallen', 'Tiefgaragen'], ['renovations', 'Renovierungs'],
     ['reservations', 'Reservierungs'], ['bewilligungs', 'Genehmigungs'], ['pikett', 'Bereitschafts'],
     ['primarlehr', 'Grundschullehr'], ['medienmitteilungs', 'Pressemitteilungs'],
-    ['offert', 'Angebots', '^offerte'], ['annullations', 'Stornierungs'], ['töff', 'Motorrad'],
+    ['offerten', 'Angebots'], ['offert', 'Angebots', '^offerte'], ['annullations', 'Stornierungs'], ['töff', 'Motorrad'],
     ['rinds', 'Rinder', '^rindsleder'],
   ],
 

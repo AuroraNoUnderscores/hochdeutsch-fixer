@@ -268,6 +268,13 @@ const cases = [
   ['Der Neulenker muss vorsichtig fahren.', 'Der Fahranfänger muss vorsichtig fahren.'],
   ['Für Neulenkerinnen gilt eine Probezeit.', 'Für Fahranfängerinnen gilt eine Probezeit.'],
 
+  // compounds with culinary loanwords, linking elements, and English exclusions
+  ['Pouletfilet mit Rahmspinat', 'Hähnchenfilet mit Sahnespinat'],
+  ['POULETFILET', 'HÄHNCHENFILET'],
+  ['Rindsfilet und Pouletkeulen', 'Rinderfilet und Hähnchenkeulen'],
+  ['Die Offertenanfrage kam pünktlich.', 'Die Angebotsanfrage kam pünktlich.'],
+  ['Die Tramway fährt durch die Stadt.', 'Die Tramway fährt durch die Stadt.'],
+
   // Hamburg mode
   ['Ich kaufe zwei Weggli.', 'Ich kaufe zwei Rundstücke.', 'hamburg'],
   ['Am Samstag sind die Brötchen frisch.', 'Am Sonnabend sind die Rundstücke frisch.', 'hamburg'],
@@ -298,10 +305,12 @@ for (const [input, want] of [['GYROS VOM POULET', 'Gyros Vom Poulet'], ['Die SBB
 // a greeting opening a sentence is not sent to the model as a possible name
 // ("Grüezi! Ich habe mein Velo …" was a place to it at 0.89); inside a name it is
 for (const [input, mode, want] of [['Grüezi! Ich habe mein Velo auf dem Trottoir parkiert.', 'hamburg', false],
+                                   ['GRÜEZI! Ich habe mein Velo auf dem Trottoir parkiert.', 'neutral', false],
                                    ['Hoi, wie geht es?', 'neutral', false],
-                                   ['Wir trinken einen Kaffee im Café Grüezi.', 'neutral', true]]) {
+                                   ['Wir trinken einen Kaffee im Café Grüezi.', 'neutral', true],
+                                   ['Wir trinken einen Kaffee im CAFÉ GRÜEZI.', 'neutral', true]]) {
   total++;
-  const word = input.match(/Grüezi|Hoi/)[0];
+  const word = input.match(/Grüezi|Hoi/i)[0];
   const asked = E.convert(input, { mode }).pieces.some(p => typeof p === 'object' && p.name && p.orig?.includes(word));
   if (asked !== want) { fail++; log(`FAIL name check for "${word}"\n  in:   ${input}\n  want: ${want}\n  got:  ${asked}`); }
 }

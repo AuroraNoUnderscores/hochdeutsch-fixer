@@ -5,8 +5,12 @@
 // A sentence that runs through a link or a bold word ("die <a>Offerte</a>") is
 // converted as one text, and the result goes back into the nodes it came from.
 (() => {
+  const TOKEN = /\p{L}+|\p{N}+(?:['’.,]\p{N}+)*|\s+|[^\p{L}\p{N}\s]/gu;   // 1'250'000 is one token
+  const RESYNC = 3;     // tokens that must match again after a change
+  const REACH = 40;     // how far, in tokens, a change may reach on either side
+  if (typeof module !== 'undefined' && module.exports) module.exports = { diff, splitAt, spread };
   // A PDF shown in the viewer page is converted by pdfview.js instead.
-  if (document.documentElement?.hasAttribute('data-hdfx-pdf')) return;
+  if (typeof document === 'undefined' || document.documentElement?.hasAttribute('data-hdfx-pdf')) return;
   const E = globalThis.HD_ENGINE;
   // text node -> its run: { nodes, origs, convs (per node), orig, conv (joined), counted, pieces }
   const originals = new Map();
@@ -14,7 +18,7 @@
   let mode = 'hamburg', llm = true, count = 0, active = false, observer = null, pageMeta = false, pageGerman = false, pageSwiss = false;
   const queue = [];
   let pumping = false;
-  let reported = '', reportTimer = null;
+  let reported = '', reportTimer = null, lateTimer = null, domVersion = 0;
   let highlight = false;
   let rejects = [];     // places the reader put back (engine.js, rejection)
 
@@ -36,10 +40,6 @@
   }
 
   // ---------- what changed, for the popup's list and the highlights ----------
-
-  const TOKEN = /\p{L}+|\p{N}+(?:['’.,]\p{N}+)*|\s+|[^\p{L}\p{N}\s]/gu;   // 1'250'000 is one token
-  const RESYNC = 3;     // tokens that must match again after a change
-  const REACH = 40;     // how far, in tokens, a change may reach on either side
 
   // Word-level differences between a node's original and converted text, as
   // [start, end, from, to] with offsets into the converted text. Rewrites are
@@ -93,7 +93,11 @@
   // ---------- a run's text, node by node ----------
   // Offsets in a run's converted text, and the nodes they fall in.
   const runs = () => new Set(originals.values());
-  const shows = (run, n) => { const i = run.nodes.indexOf(n); return i >= 0 && originals.get(n) === run && n.nodeValue === run.convs[i]; };
+  const shows = (run, n) => {
+    if (!n.isConnected) return false;
+    const i = run.nodes.indexOf(n);
+    return i >= 0 && originals.get(n) === run && n.nodeValue === run.convs[i];
+  };
   const current = run => run.nodes.every(n => shows(run, n));
   function starts(run) {
     if (run.starts?.convs !== run.convs) {
@@ -150,7 +154,7 @@
       for (const [, , word] of namesOf(rec)) names.set(word, (names.get(word) || 0) + 1);
     }
     for (const [el, map] of attrs) for (const [name, rec] of map) {
-      if (el.getAttribute(name) !== rec.conv) continue;
+      if (!el.isConnected || el.getAttribute(name) !== rec.conv) continue;
       for (const [, , from, to] of changesOf(rec)) {
         const k = from + '\0' + to;
         changes.set(k, (changes.get(k) || 0) + 1);
@@ -275,6 +279,7 @@
       .row.kept .from, .row.kept .arrow { display: none; }
       .row.kept .to { background: none; text-decoration: underline dotted #0a84ff 2px; text-underline-offset: 3px; }
       .note { margin-top: 3px; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+      .note:empty { display: none; }
       @media (prefers-reduced-motion: reduce) {
         .card { transition: opacity 100ms linear; transform: translate3d(var(--x, 0), var(--y, 0), 0); }
         .card.fresh .from { animation: none; }
@@ -363,6 +368,7 @@
     add('pointerdown', onTap, { passive: true, capture: true });
     add('keydown', onKey, true);
     add('scroll', onScroll, { passive: true, capture: true });
+    add('wheel', onScroll, { passive: true, capture: true });
     add('blur', onScroll);
     if (!want) { hide(true); tip?.host.remove(); }
   }
@@ -378,18 +384,27 @@
   // Schweiz sagt man Velo", is left alone by engine.js anyway.)
   const MENTION = 'q,cite,dfn,abbr,var';
   const ITALIC = 'em,i';
-  // (a naming word up to three words before them, or a few words after them:
-  // "die Zürcher nennen es <i>Velo</i>", "<i>Velo</i> ist das Schweizer Wort")
-  const NAMING = 'sagt|sagen|sagte|sagten|heisst|heißt|heissen|heißen|hiess|hieß|hiessen|hießen|nennt|nennen|nannte|nannten|schreibt|schreiben|schrieb|spricht|sprechen|sprach|statt|anstatt|anstelle|Wort|Wörter|Worte|Begriff|Begriffe|Ausdruck|Ausdrücke|Bezeichnung|Bezeichnungen|Helvetismus|Helvetismen';
+  // Strong naming words may sit up to three words before the italic ("die
+  // Zürcher nennen es <i>Velo</i>"). Speech/writing verbs only count with
+  // filler words ("sagt man <i>Velo</i>", not "schreibt seinem <i>Mami</i>"),
+  // and "statt" only directly before a bare word ("statt <i>Velo</i>", not
+  // "Statt dem <i>Velo</i> nahm er den Bus").
+  const NAMING_STRONG = 'heisst|heißt|heissen|heißen|hiess|hieß|hiessen|hießen|nennt|nennen|nannte|nannten|Wort|Wörter|Begriff|Begriffe|Ausdruck|Ausdrücke|Bezeichnung|Bezeichnungen|Helvetismus|Helvetismen';
+  const NAMING_SPEECH = 'sagt|sagen|sagte|sagten|schreibt|schreiben|schrieb|schrieben|spricht|sprechen|sprach|sprachen';
+  const SPEECH_FILL = 'man|hier|dort|dazu|auch|oft|meist|eher|lieber|einfach|es|noch|immer';
   // (word edges by letters: \b knows only ASCII, so "hieß" never ended a word)
-  const NAMING_BEFORE = new RegExp(`(?:(?<![\\p{L}\\p{N}])(?:${NAMING})(?![\\p{L}\\p{N}])(?:[\\s,:]+[^\\s.!?]+){0,3}|[„“"«»‹›‚‘])[\\s,:]*$`, 'iu');
-  const NAMING_AFTER = new RegExp(`^(?:[“”"»«‹›‘’]|\\s*[(=]|[^.!?]{0,40}?(?<![\\p{L}\\p{N}])(?:heisst|heißt|heissen|heißen|bedeutet|meint|sagt man|nennt man|Wort|Wörter|Begriff|Ausdruck|Bezeichnung|Helvetismus|Helvetismen|schweizerisch|Schweizerdeutsch|Mundart|Dialekt)(?![\\p{L}\\p{N}]))`, 'iu');
+  const NAMING_BEFORE = new RegExp(`(?:(?<![\\p{L}\\p{N}])(?:${NAMING_STRONG})(?![\\p{L}\\p{N}])(?:[\\s,:]+[^\\s.!?]+){0,3}|(?<![\\p{L}\\p{N}])(?:${NAMING_SPEECH})(?![\\p{L}\\p{N}])(?:[\\s,:]+(?:${SPEECH_FILL})(?![\\p{L}\\p{N}])){0,2}|(?<![\\p{L}\\p{N}])(?:statt|anstatt|anstelle)(?![\\p{L}\\p{N}])|[„“"«»‹›‚‘])[\\s,:]*$`, 'iu');
+  // A bare noun before "heisst"/"bedeutet" is being defined ("<i>Spital</i>
+  // heisst …"); one after an article ("Das <i>Velo</i> bedeutet mir viel") is not.
+  const DET_BEFORE = /(?<![\p{L}\p{N}])(?:der|die|das|den|dem|des|ein|eine|einen|einem|einer|eines|kein|keine|keinen|keinem|keiner|keines|mein|meine|meinen|meinem|meiner|meines|dein|deine|sein|seine|seinen|seinem|seiner|ihr|ihre|ihren|ihrem|ihrer|unser|unsere|dieses?|diese[rnms]?)(?![\p{L}\p{N}])(?:\s+[\p{L}\p{N}-]+){0,2}\s*$/iu;
+  const NAMING_AFTER_DEFINE = /^\s*(?:heisst|heißt|heissen|heißen|bedeutet(?!\s+(?:mir|dir|ihm|ihr|uns|euch|ihnen)(?![\p{L}\p{N}])))(?![\p{L}\p{N}])/iu;
+  const NAMING_AFTER = /^(?:[“”"»«‹›‘’]|\s*=|[^.!?,;:]{0,40}?(?<![\p{L}\p{N}])(?:sagt man|nennt man|Wort|Wörter|Begriff|Ausdruck|Bezeichnung|Helvetismus|Helvetismen|schweizerisch|Schweizerdeutsch|Mundart|Dialekt)(?![\p{L}\p{N}]))/iu;
   const LIST = /^\s*(?:,|und|oder|bzw\.|sowie|\/)\s*$/;
   const words = el => el.textContent.trim().split(/\s+/).length;
   const named = new WeakMap();
   function namesWord(el) {
-    let v = named.get(el);
-    if (v !== undefined) return v;
+    const cached = named.get(el);
+    if (cached && cached.ver === domVersion) return cached.v;
     const block = el.parentElement?.closest(BLOCK) || el.parentElement;
     let before = '', after = '';
     if (block) {
@@ -408,9 +423,10 @@
     };
     const prev = el.previousElementSibling, next = el.nextElementSibling;
     const short = e => e?.matches(ITALIC) && words(e) <= 3;
-    v = NAMING_BEFORE.test(before) || NAMING_AFTER.test(after)
+    const v = NAMING_BEFORE.test(before) || NAMING_AFTER.test(after)
+      || (NAMING_AFTER_DEFINE.test(after) && !DET_BEFORE.test(before))
       || (short(prev) && listed(el, 'previousSibling', prev)) || (short(next) && listed(el, 'nextSibling', next));
-    named.set(el, v);
+    named.set(el, { ver: domVersion, v });
     return v;
   }
   const BLOCK = 'p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,figcaption,dd,dt,section,article,main,div,body';
@@ -425,23 +441,26 @@
   // as long as they are laid out in the line. Not a superscript or subscript
   // (a footnote mark: "Velo<sup>2</sup>"), not struck text, not code.
   const INLINE = new Set(['A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'DATA', 'DFN', 'EM', 'FONT', 'I', 'INS', 'LABEL', 'MARK', 'Q', 'SMALL', 'SPAN', 'STRONG', 'TIME', 'U', 'VAR']);
-  const inline = el => {
+  const inline = (el, cache) => {
     if (!INLINE.has(el.tagName)) return false;
+    if (cache?.has(el)) return cache.get(el);
     const d = getComputedStyle(el)?.display;   // (none in a hidden frame, in Firefox: the tag decides)
-    return !d || d === 'inline' || d === 'contents';
+    const ok = !d || d === 'inline' || d === 'contents';
+    cache?.set(el, ok);
+    return ok;
   };
-  const runRoot = node => {
-    let el = node.parentElement;
-    while (el && el.parentElement && inline(el)) el = el.parentElement;
+  const rootOf = (el, cache) => {
+    while (el && el.parentElement && inline(el, cache)) el = el.parentElement;
     return el;
   };
+  const runRoot = (node, cache) => rootOf(node.parentElement, cache);
   // The runs of text under an element, not looking into the blocks inside it:
   // text nodes joined through inline elements, broken by anything else (a
   // <br>, a block, text not to convert). Two pieces with letters touching
   // across the boundary stay apart: a menu's "<a>Home</a><a>Velo</a>" is two
   // words to the reader, set apart by the page's style.
   const WORDISH = /[\p{L}\p{N}]/u;
-  function runsIn(root) {
+  function runsIn(root, cache) {
     const out = [];
     let cur = [];
     const cut = () => { if (cur.length) out.push(cur); cur = []; };
@@ -451,10 +470,11 @@
           if (!n.nodeValue) continue;
           if (!eligible(n)) { cut(); continue; }
           const prev = cur[cur.length - 1];
-          if (prev && WORDISH.test(origText(prev).slice(-1)) && WORDISH.test(origText(n)[0])) cut();
+          const prevText = prev ? origText(prev) : '', curText = origText(n);
+          if (prevText && curText && WORDISH.test(prevText.slice(-1)) && WORDISH.test(curText[0])) cut();
           cur.push(n);
         } else if (n.nodeType === Node.ELEMENT_NODE) {
-          if (inline(n)) visit(n); else cut();
+          if (inline(n, cache)) visit(n); else cut();
         }
       }
     };
@@ -533,14 +553,16 @@
   // its letters if it was in two); words in a changed stretch pair up in order.
   // A word only added ("zügeln … nach Bern" → "ziehen … nach Bern um") goes,
   // where it lands between two nodes, into the outer one: not into the link.
-  function spread(run, conv) {
+  function spread(run, conv, styleCache) {
     const { nodes, origs, orig } = run;
     if (nodes.length === 1) return [conv];
     if (conv === orig) return origs.slice();
     const owner = [];
     origs.forEach((t, n) => { for (let k = 0; k < t.length; k++) owner.push(n); });
-    const root = runRoot(nodes[0]);
-    const depth = nodes.map(n => { let d = 0; for (let e = n.parentElement; e && e !== root; e = e.parentElement) d++; return d; });
+    const depth = run.depths || (() => {
+      const root = runRoot(nodes[0], styleCache);
+      return nodes.map(n => { let d = 0; for (let e = n.parentElement; e && e !== root; e = e.parentElement) d++; return d; });
+    })();
     const out = origs.map(() => '');
     const x = [...orig.matchAll(TOKEN)], y = conv.match(TOKEN) || [];
     const ownersOf = t => { const os = []; for (let k = t.index; k < t.index + t[0].length; k++) if (os[os.length - 1] !== owner[k]) os.push(owner[k]); return os; };
@@ -571,19 +593,38 @@
         // Words pair up from the end: a noun phrase ends in its noun, and what
         // merges or appears is at its front ("in der <a>Offerte</a>" → "im
         // <a>Angebot</a>", "im <a>Estrich</a>" → "auf dem <a>Dachboden</a>").
-        // Spaces go with the word before them (the first's, with it).
-        const xw = xs.filter(t => isWord(t[0]));
+        // Spaces stay in the node that originally held the space between those
+        // words ("<a>in der</a> <b>Offerte</b>" → "<a>im</a> <b>Angebot</b>").
+        const xw = [];
+        xs.forEach((t, idx) => { if (isWord(t[0])) xw.push({ tok: t, idx }); });
         const nw = ys.filter(isWord).length;
-        let w = 0, gap = '', last = null;
+        const gapOwner = (fromIdx, toIdx, fallback) => {
+          const spaces = [];
+          for (let k = fromIdx + 1; k < toIdx; k++) if (!isWord(xs[k][0])) spaces.push(...ownersOf(xs[k]));
+          if (spaces.length) return spaces.reduce((best, n) => (depth[n] < depth[best] ? n : best), spaces[0]);
+          return fallback;
+        };
+        let w = 0, gap = '', last = null, prevIdx = -1;
         for (const t of ys) {
           if (!isWord(t)) { gap += t; continue; }
-          const src = xw[Math.max(0, xw.length - nw + w)];
-          if (gap) { out[last ?? ownersOf(src)[0]] += gap; gap = ''; }
-          if (w >= nw - xw.length) put(src, t); else out[ownersOf(src)[0]] += t;
+          const entry = xw[Math.max(0, xw.length - nw + w)];
+          const src = entry.tok;
+          const nextOwner = ownersOf(src)[0];
+          if (gap) {
+            const target = last == null
+              ? gapOwner(-1, xw[0].idx, ownersOf(xw[0].tok)[0])
+              : prevIdx < entry.idx
+                ? gapOwner(prevIdx, entry.idx, last)
+                : last;
+            out[target] += gap;
+            gap = '';
+          }
+          if (w >= nw - xw.length) put(src, t); else out[nextOwner] += t;
           last = ownersOf(src).at(-1);
+          prevIdx = entry.idx;
           w++;
         }
-        if (gap) out[last ?? os[os.length - 1]] += gap;
+        if (gap) out[gapOwner(prevIdx, xs.length, last ?? os[os.length - 1])] += gap;
       }
     };
     // Which tokens stayed: the longest common run of tokens (not the first
@@ -598,12 +639,12 @@
     const L = new Uint32Array((n + 1) * (m + 1));
     for (let p = n - 1; p >= 0; p--)
       for (let q = m - 1; q >= 0; q--)
-        L[p * (m + 1) + q] = x[lo + p][0] === y[lo + q] ? L[(p + 1) * (m + 1) + q + 1] + 1 : Math.max(L[(p + 1) * (m + 1) + q], L[p * (m + 1) + q + 1]);
+        L[p * (m + 1) + q] = isWord(x[lo + p][0]) && x[lo + p][0] === y[lo + q] ? L[(p + 1) * (m + 1) + q + 1] + 1 : Math.max(L[(p + 1) * (m + 1) + q], L[p * (m + 1) + q + 1]);
     for (let k = 0; k < lo; k++) put(x[k], y[k]);
     let p = 0, q = 0, hp = 0, hq = 0;
     const flush = () => { hunk(x.slice(lo + hp, lo + p), y.slice(lo + hq, lo + q), lo + hp < x.length ? x[lo + hp].index : orig.length); };
     while (p < n || q < m) {
-      if (p < n && q < m && x[lo + p][0] === y[lo + q] && L[p * (m + 1) + q] === L[(p + 1) * (m + 1) + q + 1] + 1) {
+      if (p < n && q < m && isWord(x[lo + p][0]) && x[lo + p][0] === y[lo + q] && L[p * (m + 1) + q] === L[(p + 1) * (m + 1) + q + 1] + 1) {
         flush();
         put(x[lo + p], y[lo + q]);
         p++; q++; hp = p; hq = q;
@@ -628,7 +669,7 @@
 
   const write = run => run.nodes.forEach((n, i) => { if (n.nodeValue !== run.convs[i]) n.nodeValue = run.convs[i]; });
 
-  function convert(nodes) {
+  function convert(nodes, batch) {
     const prev = originals.get(nodes[0]);
     if (prev && prev.nodes.length === nodes.length && nodes.every((n, i) => prev.nodes[i] === n) && current(prev)) return;   // as it was
     const origs = nodes.map(origText);
@@ -640,6 +681,7 @@
     const rest = [];
     for (const o of olds) {
       count -= o.counted;
+      o.counted = 0;
       o.nodes.forEach((n, i) => {
         if (originals.get(n) !== o) return;
         if (!nodes.includes(n)) { if (n.nodeValue === o.convs[i]) n.nodeValue = o.origs[i]; rest.push(n); }
@@ -654,29 +696,76 @@
     const choices = r.pieces.some(p => typeof p === 'object');
     const run = { nodes, origs, orig, conv: r.changes ? r.text : orig, counted: r.changes, pieces: r.pieces };
     if (!r.changes && !choices) restore();     // nothing to change (any more): what an earlier run had changed goes back
-    else if (!(run.convs = spread(run, run.conv))) {
+    else if (!(run.convs = spread(run, run.conv, batch?.styleCache))) {
       restore();                               // the words would not go back into their nodes: each on its own
-      if (nodes.length > 1) nodes.forEach(n => convert([n]));
+      if (nodes.length > 1) nodes.forEach(n => convert([n], batch));
     } else {
+      // Measure viewport visibility before mutating DOM when not already measured by walk().
+      const visible = batch ? batch.visible : (choices && llm ? inView(nodes[0]) : false);
       for (const n of nodes) originals.set(n, run);
       write(run);
       if (r.changes) { count += r.changes; report(); }
       if (choices && llm) {
         const item = { run, pieces: r.pieces, fixed: r.fixed };
-        inView(nodes[0]) ? queue.unshift(item) : queue.push(item);
-        pump();
+        if (batch) (visible ? batch.visibleItems : batch.laterItems).push(item);
+        else { visible ? queue.unshift(item) : queue.push(item); pump(); }
       }
     }
     for (const n of rest) if (!originals.has(n) && n.isConnected) fix(n);
   }
 
   function fix(node) {
+    if (!node.isConnected) return;
     const old = originals.get(node);
     if (old && shows(old, node)) return;       // our own write
     const root = runRoot(node);
-    if (!root) return;
-    const run = runsIn(root).find(r => r.includes(node));
-    if (run) convert(run);
+    const run = root && runsIn(root).find(r => r.includes(node));
+    if (run) { convert(run); return; }
+    if (old) {
+      // Node became empty or ineligible: release its run and re-convert surviving siblings.
+      count -= old.counted;
+      old.counted = 0;
+      const rest = [];
+      old.nodes.forEach((n, i) => {
+        if (originals.get(n) !== old) return;
+        originals.delete(n);
+        if (n !== node && n.isConnected) {
+          if (n.nodeValue === old.convs[i]) n.nodeValue = old.origs[i];
+          rest.push(n);
+        }
+      });
+      report();
+      for (const n of rest) if (!originals.has(n) && n.isConnected) fix(n);
+    }
+  }
+
+  // Drop entries for nodes and elements removed from the DOM so long-lived SPAs
+  // do not leak memory or drift in their replacement count.
+  function pruneDisconnected() {
+    const reconvert = new Set();
+    let dirty = false;
+    for (const run of runs()) {
+      if (run.nodes.every(n => n.isConnected)) continue;
+      count -= run.counted;
+      run.counted = 0;
+      dirty = true;
+      run.nodes.forEach((n, i) => {
+        if (originals.get(n) !== run) return;
+        originals.delete(n);
+        if (n.isConnected) {
+          if (n.nodeValue === run.convs[i]) n.nodeValue = run.origs[i];
+          reconvert.add(n);
+        }
+      });
+    }
+    for (const [el, map] of attrs) {
+      if (el.isConnected) continue;
+      for (const rec of map.values()) count -= rec.counted;
+      attrs.delete(el);
+      dirty = true;
+    }
+    if (dirty) report();
+    return reconvert;
   }
 
   async function pump() {
@@ -684,7 +773,9 @@
     pumping = true;
     while (queue.length && active && llm) {
       const { run, attr, pieces, fixed } = queue.shift();
-      const live = () => (attr ? attrs.get(attr.el)?.get(attr.name) === attr.rec && attr.el.getAttribute(attr.name) === attr.rec.conv : current(run));
+      const live = () => (attr
+        ? attr.el.isConnected && attrs.get(attr.el)?.get(attr.name) === attr.rec && attr.el.getAttribute(attr.name) === attr.rec.conv
+        : current(run));
       if (!live()) continue;                   // page moved on
       let moved = false;
       try {
@@ -730,36 +821,64 @@
   const shownAttr = (el, name) => (name === 'title' ? !el.closest('head')
     : name === 'placeholder' ? /^(?:INPUT|TEXTAREA)$/.test(el.tagName)
     : name === 'value' && el.tagName === 'INPUT' && (/^(?:button|reset)$/i.test(el.type) || (/^submit$/i.test(el.type) && !el.name)));
-  function fixAttr(el, name) {
-    if (!active || !shownAttr(el, name) || !el.hasAttribute(name)) return;
+  function dropAttr(el, name) {
+    const map = attrs.get(el);
+    const old = map?.get(name);
+    if (!old) return;
+    count -= old.counted;
+    map.delete(name);
+    if (!map.size) attrs.delete(el);
+    report();
+  }
+  function fixAttr(el, name, attrItems) {
+    if (!active || !shownAttr(el, name)) return;
+    if (!el.hasAttribute(name)) { dropAttr(el, name); return; }
     const value = el.getAttribute(name), old = attrs.get(el)?.get(name);
     if (old && value === old.conv) return;             // our own write
-    if (!value.trim() || el.isContentEditable || el.closest('script,style,noscript,template,code,pre,kbd,samp,svg,math')) return;
-    if (!inGerman(el, { parentElement: el })) return;
+    if (!value.trim() || el.isContentEditable || el.closest('script,style,noscript,template,code,pre,kbd,samp,svg,math') || !inGerman(el, { parentElement: el })) {
+      if (old) dropAttr(el, name);
+      return;
+    }
     const info = blockInfo({ parentElement: el });
     const r = E.convert(value, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
     const choices = r.pieces.some(p => typeof p === 'object');
-    if (old) { count -= old.counted; report(); }      // the page wrote it anew
-    if (!r.changes && !choices) { attrs.get(el)?.delete(name); return; }
+    if (old) dropAttr(el, name);                       // the page wrote it anew
+    if (!r.changes && !choices) return;
     const rec = { orig: value, conv: r.changes ? r.text : value, counted: r.changes };
     (attrs.get(el) || attrs.set(el, new Map()).get(el)).set(name, rec);
     if (r.changes) { el.setAttribute(name, rec.conv); count += r.changes; report(); }
     // the model's part after the page's text: a page may have a tooltip on every link
-    if (choices && llm) { queue.push({ attr: { el, name, rec }, pieces: r.pieces, fixed: r.fixed }); pump(); }
+    if (choices && llm) {
+      const item = { attr: { el, name, rec }, pieces: r.pieces, fixed: r.fixed };
+      if (attrItems) attrItems.push(item); else { queue.push(item); pump(); }
+    }
   }
 
   function walk(root) {
     if (root.nodeType === Node.TEXT_NODE) return fix(root);
-    if (root.nodeType !== Node.ELEMENT_NODE) return;
+    if (root.nodeType !== Node.ELEMENT_NODE || !root.isConnected) return;
+    // Phase 1 (reads only): discover runs, styles and viewport visibility
+    // before mutating the DOM, avoiding forced synchronous layouts per run.
+    const styleCache = new Map();
     const done = new Set();
+    const discovered = [];
     const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let n; (n = tw.nextNode());) {
-      const r = runRoot(n);
+      const r = runRoot(n, styleCache);
       if (!r || done.has(r)) continue;
       done.add(r);
-      for (const run of runsIn(r)) convert(run);
+      for (const run of runsIn(r, styleCache)) discovered.push({ run, visible: inView(run[0]) });
     }
-    for (const el of [root, ...root.querySelectorAll(ATTR_SEL)]) if (el.matches(ATTR_SEL)) for (const name of ATTRS) fixAttr(el, name);
+    const attrEls = [root, ...root.querySelectorAll(ATTR_SEL)].filter(el => el.matches(ATTR_SEL));
+    // Phase 2 (compute & writes): convert runs and attributes, then enqueue once.
+    const visibleItems = [], laterItems = [], attrItems = [];
+    for (const { run, visible } of discovered) convert(run, { visible, visibleItems, laterItems, styleCache });
+    for (const el of attrEls) for (const name of ATTRS) fixAttr(el, name, attrItems);
+    // Visible runs stay in top-to-bottom order ahead of offscreen runs and tooltips.
+    if (visibleItems.length) queue.unshift(...visibleItems);
+    if (laterItems.length) queue.push(...laterItems);
+    if (attrItems.length) queue.push(...attrItems);
+    if (visibleItems.length || laterItems.length || attrItems.length) pump();
   }
 
   // A whole page about language (a spelling blog, a dictionary entry) is left
@@ -779,36 +898,63 @@
     } else if (late && german && !pageGerman) {
       stop();                          // the article rendered late: redo the page as German
       start();
+      return;
     }
     pageGerman = german;
     pageSwiss = E.isSwiss(t);
   }
 
+  const ownNode = n => n.nodeType === Node.ELEMENT_NODE && (n.id === STYLE_ID || n.tagName === 'HOCHDEUTSCH-FIXER-TIP');
+
   function start() {
     active = true;
     pageMeta = false;
+    domVersion++;
     checkPage(false);
     if (pageMeta) return;
     walk(document.documentElement);
-    setTimeout(() => active && checkPage(true), 1500); // late-rendered articles
+    clearTimeout(lateTimer);
+    lateTimer = setTimeout(() => active && checkPage(true), 1500); // late-rendered articles
     observer = new MutationObserver(muts => {
+      domVersion++;
+      let hadRemoved = false;
+      const added = [], dirtyRoots = new Set();
       for (const m of muts) {
-        if (m.type === 'characterData') fix(m.target);
-        else if (m.type === 'attributes') fixAttr(m.target, m.attributeName);
-        else m.addedNodes.forEach(walk);
+        if (m.type === 'characterData') {
+          if (m.target.isConnected) fix(m.target);
+        } else if (m.type === 'attributes') {
+          if (m.target.isConnected) fixAttr(m.target, m.attributeName);
+        } else if (m.type === 'childList') {
+          let touched = false;
+          for (const n of m.removedNodes) if (!ownNode(n)) { hadRemoved = true; touched = true; }
+          for (const n of m.addedNodes) if (!ownNode(n)) { added.push(n); touched = true; }
+          if (touched && m.target.nodeType === Node.ELEMENT_NODE && m.target.isConnected) {
+            const root = rootOf(m.target);
+            if (root) dirtyRoots.add(root);
+          }
+        }
       }
+      const reconvert = hadRemoved ? pruneDisconnected() : null;
+      for (const n of added) if (n.isConnected) walk(n);
+      for (const root of dirtyRoots) {
+        if (!root.isConnected) continue;
+        for (const run of runsIn(root)) convert(run);
+      }
+      if (reconvert) for (const n of reconvert) if (!originals.has(n) && n.isConnected) fix(n);
     });
     observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
     report();
   }
 
   function revert() {
+    clearTimeout(lateTimer);
+    lateTimer = null;
     observer?.disconnect();
     observer = null;
     queue.length = 0;
     for (const [node, run] of originals) if (shows(run, node)) node.nodeValue = run.origs[run.nodes.indexOf(node)];
     originals.clear();
-    for (const [el, map] of attrs) for (const [name, rec] of map) if (el.getAttribute(name) === rec.conv) el.setAttribute(name, rec.orig);
+    for (const [el, map] of attrs) for (const [name, rec] of map) if (el.isConnected && el.getAttribute(name) === rec.conv) el.setAttribute(name, rec.orig);
     attrs.clear();
     count = 0;
     report();
