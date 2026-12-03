@@ -157,7 +157,7 @@ browser.runtime.onConnect.addListener(port => {
   load.ports.add(port);
   port.postMessage({
     type: 'start', url: load.url, filename: load.filename, length: load.length,
-    data: load.size ? joined(load).slice() : null, done: load.done, failed: load.failed,
+    data: load.size ? joined(load) : null, done: load.done, failed: load.failed,
   });
   port.onMessage.addListener(msg => {
     if (msg.type === 'range') {
@@ -173,7 +173,9 @@ browser.runtime.onConnect.addListener(port => {
 });
 
 browser.tabs.onRemoved.addListener(tabId => {
-  for (let n = loads.length - 1; n >= 0; n--) if (loads[n].tabId === tabId) loads.splice(n, 1);
+  for (let n = loads.length - 1; n >= 0; n--) {
+    if (loads[n].tabId === tabId) { loads[n].abort?.(); loads.splice(n, 1); }
+  }
 });
 
 // ---------- PDFs on this computer ----------
@@ -235,7 +237,7 @@ export async function local({ data, name }, sender) {
 // page names itself; and where the helper is missing, the page asks as before.
 const HELPER = 'hochdeutsch_fixer';
 export async function localNative(sender) {
-  const url = sender.url, tabId = sender.tab?.id ?? -1;
+  const url = sender.url, tabId = sender.tab?.id ?? -1, frameId = sender.frameId ?? 0;
   const file = shown.get(tabId);
   if (!url?.startsWith(LOCAL) || !file) return { error: 'this tab was not opening a PDF from this computer' };
   const want = new URL(file);
@@ -244,14 +246,14 @@ export async function localNative(sender) {
   if (!(await browser.permissions.contains({ permissions: ['nativeMessaging'] }))) return { error: 'permission' };
   const path = filePath(want);
   if (!path) return { error: 'no path for ' + want.href };
-  let data;
-  try { data = await readNative(path); } catch (err) {
+  const name = path.split(/[\\/]/).pop() || 'document.pdf';
+  try { await startNativeLoad(path, url, tabId, frameId, name); } catch (err) {
     // what went wrong, for the page to show: the helper not found or not
     // started (Firefox's message), or the helper's own answer
     console.warn('[Hochdeutsch-Fixer] file helper:', path, err);
     return { error: String(err?.message || err) };
   }
-  return { html: await local({ data: data.buffer, name: path.split(/[\\/]/).pop() }, sender) };
+  return { html: await localViewerHtml() };
 }
 
 // A file:// address as the system names the file: /home/… on Linux and macOS,
@@ -275,11 +277,24 @@ export function waitForNativeIdle() {
   return new Promise(resolve => nativeIdleWaiters.push(resolve));
 }
 
+const decodeBase64 = typeof Uint8Array.fromBase64 === 'function'
+  ? s => Uint8Array.fromBase64(s)
+  : s => {
+      const bin = atob(s), u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      return u;
+    };
+
 // The helper's protocol (native/hdfx_file.sh): the path in base64, then the
 // file in base64 pieces of 512 KiB, then "done", or an error.
-function readNative(path) {
+// Resolves as soon as the first chunk arrives so the viewer opens immediately
+// and receives the rest of the file progressively (like an HTTP PDF).
+function startNativeLoad(path, url, tabId, frameId, filename) {
   activeNativeReads++;
+  let finished = false;
   const finish = () => {
+    if (finished) return;
+    finished = true;
     if (activeNativeReads > 0) activeNativeReads--;
     if (activeNativeReads === 0) {
       const waiters = nativeIdleWaiters;
@@ -289,44 +304,71 @@ function readNative(path) {
   };
   return new Promise((resolve, reject) => {
     const port = browser.runtime.connectNative(HELPER);
-    const parts = [];
-    let size = 0;
-    let settled = false;
+    const load = {
+      url, tabId, frameId, filename,
+      length: undefined, chunks: [], size: 0, done: false, failed: false, ports: new Set(),
+    };
+    let started = false;
     let timer = null;
-    const settle = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      finish();
-      fn(val);
+    const stop = () => { clearTimeout(timer); finish(); };
+    const fail = err => {
+      stop();
+      if (!started) { started = true; reject(err); return; }
+      if (load.done || load.failed) return;
+      load.failed = true;
+      for (const p of load.ports) p.postMessage({ type: 'error', error: String(err?.message || err) });
+    };
+    load.abort = () => {
+      port.disconnect();
+      fail(new Error('aborted'));
+    };
+    const begin = () => {
+      if (started) return;
+      started = true;
+      loads.push(load);
+      if (loads.length > 20) loads.splice(0, loads.length - 20).forEach(l => l.ports.size || (l.chunks = []));
+      resolve(load);
     };
     const resetTimer = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
         port.disconnect();
-        settle(reject, new Error('the helper took too long'));
+        fail(new Error('the helper took too long'));
       }, 60000);
     };
     resetTimer();
     port.onMessage.addListener(m => {
       if (typeof m?.chunk === 'string') {
         resetTimer();
-        const bin = atob(m.chunk), part = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) part[i] = bin.charCodeAt(i);
-        parts.push(part);
-        size += part.length;
+        const chunk = decodeBase64(m.chunk);
+        load.chunks.push(chunk);
+        load.size += chunk.byteLength;
+        if (!started) {
+          begin();
+        } else {
+          for (const p of load.ports) p.postMessage({ type: 'chunk', chunk, loaded: load.size, total: load.length });
+        }
         return;
       }
       port.disconnect();
-      if (!m?.done) return settle(reject, new Error(m?.error || 'the helper failed'));
+      if (!m?.done) return fail(new Error(m?.error || 'the helper failed'));
       // every byte, or none: a PDF missing some shows only blank pages
-      if (typeof m.size === 'number' && m.size !== size) return settle(reject, new Error(`the helper sent ${size} of ${m.size} bytes`));
-      const data = new Uint8Array(size);
-      let at = 0;
-      for (const part of parts) { data.set(part, at); at += part.length; }
-      settle(resolve, data);
+      if (typeof m.size === 'number' && m.size !== load.size) {
+        return fail(new Error(`the helper sent ${load.size} of ${m.size} bytes`));
+      }
+      load.length = load.size;
+      load.done = true;
+      stop();
+      if (!started) {
+        begin();
+      } else {
+        for (const p of load.ports) p.postMessage({ type: 'done' });
+      }
     });
-    port.onDisconnect.addListener(p => settle(reject, p.error || new Error('the helper stopped without answering')));
+    port.onDisconnect.addListener(p => {
+      if (load.done || load.failed) return;
+      fail(p.error || new Error('the helper stopped without answering'));
+    });
     const utf8 = new TextEncoder().encode(path);
     port.postMessage({ path: btoa(String.fromCharCode(...utf8)) });
   });

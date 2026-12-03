@@ -22,11 +22,13 @@
   .alt p { margin: 8px 0 0; text-align: left; }
   .alt + .alt { margin-top: 12px; }
   .error { color: var(--accent); margin: 10px 0 0; }
+  .opening { color: var(--muted); font-size: 13px; margin: 0; }
   body.over main { outline: 2px dashed var(--accent); outline-offset: 6px; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
+<p id="opening" class="opening" hidden></p>
 <main id="ask" hidden>
   <h1 id="name"></h1>
   <p>Firefox lets no extension open a file on your computer by itself. Hand this one over once, and it opens converted.</p>

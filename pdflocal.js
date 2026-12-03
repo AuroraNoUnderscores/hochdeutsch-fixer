@@ -7,6 +7,7 @@
   const file = new URLSearchParams(location.search).get('file') || '';
   let name = 'document.pdf';
   try { name = decodeURIComponent(new URL(file).pathname.split('/').pop()) || name; } catch {}
+  document.title = name;
 
   async function open(data, fileName) {
     const html = await browser.runtime.sendMessage({ type: 'pdf-local', data, name: fileName }).catch(() => null);
@@ -17,9 +18,18 @@
   // it did not open the file is kept, to be shown with the setup text.
   let why = '';
   async function helper() {
-    const r = await browser.runtime.sendMessage({ type: 'pdf-local-native' }).catch(err => ({ error: String(err) }));
-    why = r?.error || '';
-    return show(r?.html);
+    const wait = setTimeout(() => {
+      $('opening').textContent = `Opening ${name}…`;
+      $('opening').hidden = false;
+    }, 250);
+    try {
+      const r = await browser.runtime.sendMessage({ type: 'pdf-local-native' }).catch(err => ({ error: String(err) }));
+      why = r?.error || '';
+      return show(r?.html);
+    } finally {
+      clearTimeout(wait);
+      $('opening').hidden = true;
+    }
   }
   function setup() {
     $('setup').hidden = false;
@@ -44,6 +54,7 @@
 
   function ask() {
     document.title = name;
+    $('opening').hidden = true;
     $('name').textContent = name;
     $('pick').textContent = `Open ${name}`;
     $('ask').hidden = false;

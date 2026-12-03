@@ -78,7 +78,7 @@
       if (typeof filename !== 'string' || (!/\.pdf$/i.test(filename) && !isAttachment)) filename = 'document.pdf';
       let data = null;
       if (blobUrl) { try { data = await (await fetch(blobUrl)).arrayBuffer(); } catch {} }
-      data ||= (await bytes.whenDone).buffer;
+      if (!data) { await bytes.whenDone; data = bytes.all().buffer; }
       await browser.runtime.sendMessage({ type: 'pdf-download', token, data, filename, url: originalUrl });
     }
 
@@ -124,6 +124,7 @@
 
     // ---------- the PDF's bytes, streamed as the browser streams them ----------
 
+    const cloneForPage = typeof cloneInto === 'function' ? u => u : u => u.slice();
     const bytes = {
       chunks: [], size: 0, done: false, waiting: [],
       whenDone: null,
@@ -150,18 +151,18 @@
         info = msg;
         if (msg.data) { bytes.chunks.push(msg.data); bytes.size = msg.data.byteLength; }
         bytes.done = msg.done;
-        if (msg.done) resolveDone(bytes.all());
+        if (msg.done) resolveDone();
         if (viewerWaiting) startLoading();
         return;
       }
       if (msg.type === 'chunk') {
         bytes.chunks.push(msg.chunk); bytes.size += msg.chunk.byteLength;
-        if (started) post({ pdfjsLoadAction: 'progressiveRead', loaded: msg.loaded, total: msg.total, chunk: msg.chunk });
+        if (started) post({ pdfjsLoadAction: 'progressiveRead', loaded: msg.loaded, total: msg.total, chunk: cloneForPage(msg.chunk) });
         return;
       }
       if (msg.type === 'done') {
         bytes.done = true;
-        resolveDone(bytes.all());
+        resolveDone();
         if (started) post({ pdfjsLoadAction: 'progressiveDone' });
         for (const [b, e] of bytes.waiting.splice(0)) bytes.range(b, e);
         return;
@@ -194,12 +195,12 @@
         // The bytes are gone (the extension was reloaded): fetch the PDF again.
         fetch(location.href, { credentials: 'include' }).then(r => r.arrayBuffer()).then(buf => {
           const data = new Uint8Array(buf);
-          bytes.chunks = [data]; bytes.size = data.byteLength; bytes.done = true; resolveDone(data);
-          post({ pdfjsLoadAction: 'supportsRangedLoading', rangeEnabled: false, streamingEnabled: true, pdfUrl: location.href, length: data.byteLength, data, done: true, filename: null });
+          bytes.chunks = [data]; bytes.size = data.byteLength; bytes.done = true; resolveDone();
+          post({ pdfjsLoadAction: 'supportsRangedLoading', rangeEnabled: false, streamingEnabled: true, pdfUrl: location.href, length: data.byteLength, data: cloneForPage(data), done: true, filename: null });
         }, () => post({ pdfjsLoadAction: 'supportsRangedLoading', length: 0, data: null, done: true }));
         return;
       }
-      const data = bytes.size ? bytes.all().slice() : undefined;
+      const data = bytes.size ? cloneForPage(bytes.all()) : undefined;
       post({
         pdfjsLoadAction: 'supportsRangedLoading', rangeEnabled: false, streamingEnabled: true,
         pdfUrl: info.url, length: info.length ?? -1, data, done: bytes.done, filename: info.filename,

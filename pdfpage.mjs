@@ -338,6 +338,8 @@ async function buildFindLayer(view) {
   findLayers.set(idx, div);
 }
 
+const findYield = () => new Promise(r => (typeof requestIdleCallback === 'function' ? requestIdleCallback(r, { timeout: 100 }) : setTimeout(r, 16)));
+
 async function pumpFind() {
   if (findBusy) return;
   findBusy = true;
@@ -346,7 +348,7 @@ async function pumpFind() {
     const idx = findQueue.shift();
     const view = viewer.getPageView(idx);
     try { if (view) await buildFindLayer(view); } catch (err) { console.error('[Hochdeutsch-Fixer]', err); }
-    await new Promise(r => setTimeout(r, 0));
+    await findYield();
   }
   findBusy = false;
 }
