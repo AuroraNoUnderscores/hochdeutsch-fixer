@@ -657,8 +657,98 @@ globalThis.HD_PDFTEXT = (() => {
     return docStats;
   }
 
+  // Pack short eszett jobs across paragraphs up to PACK_MAX chars so a page
+  // with many short paragraphs runs in 1–2 DistilBERT passes instead of 10+.
+  const PACK_MAX = 900;
+  function packRankJobs(flat) {
+    const packed = [];
+    const unpack = [];
+    let cur = null;
+    const flush = () => {
+      if (!cur) return;
+      packed.push({ type: 'eszett', text: cur.text, offsets: cur.offsets, spans: cur.spans });
+      unpack.push({ group: cur.members });
+      cur = null;
+    };
+    const other = [];
+    flat.forEach((job, flatIdx) => {
+      if (job.type !== 'eszett') { other.push([job, flatIdx]); return; }
+      const sep = cur ? '\n\n' : '';
+      if (cur && cur.text.length + sep.length + job.text.length > PACK_MAX) flush();
+      if (!cur) cur = { text: '', offsets: [], spans: [], members: [] };
+      const base = cur.text ? cur.text.length + 2 : 0;
+      if (cur.text) cur.text += '\n\n';
+      cur.text += job.text;
+      const offStart = cur.offsets.length;
+      for (const o of job.offsets) cur.offsets.push(o + base);
+      const spanStart = cur.spans.length;
+      for (const [a, b] of job.spans || []) cur.spans.push([a + base, b + base]);
+      cur.members.push({ flatIdx, offStart, offLen: job.offsets.length, spanStart, spanLen: (job.spans || []).length });
+      if (cur.text.length >= PACK_MAX) flush();
+    });
+    flush();
+    for (const [job, flatIdx] of other) { packed.push(job); unpack.push(flatIdx); }
+    return { packed, unpack };
+  }
+
+  function unpackRankPicks(picks, unpack, total) {
+    if (!Array.isArray(picks)) return null;
+    const out = new Array(total).fill(null);
+    unpack.forEach((u, k) => {
+      const res = picks[k];
+      if (typeof u === 'number') { out[u] = res; return; }
+      if (!res) return;
+      const ss = Array.isArray(res) ? res : res.ss;
+      const names = Array.isArray(res) ? null : res.names;
+      for (const m of u.group) {
+        out[m.flatIdx] = {
+          ss: Array.isArray(ss) ? ss.slice(m.offStart, m.offStart + m.offLen) : null,
+          names: Array.isArray(names) ? names.slice(m.spanStart, m.spanStart + m.spanLen) : null,
+        };
+      }
+    });
+    return out;
+  }
+
+  async function resolvePageJobs(E, jobs, { priority, page }) {
+    const flat = [];
+    const calls = [];
+    const resolvers = [];
+    for (const j of jobs) {
+      if (!j.r.pieces.some(p => typeof p === 'object')) continue;
+      resolvers.push(E.resolve(j.r.pieces, rankJobs => new Promise(resolve => {
+        const start = flat.length;
+        for (const rj of rankJobs) flat.push(rj);
+        calls.push({ start, len: rankJobs.length, resolve, job: j });
+      })));
+    }
+    if (!flat.length) { await Promise.all(resolvers); return; }
+    const { packed, unpack } = packRankJobs(flat);
+    let picks = null;
+    try {
+      const raw = await browser.runtime.sendMessage({ type: 'rank', jobs: packed, priority, page });
+      picks = unpackRankPicks(raw, unpack, flat.length);
+    } catch { /* background not available: the rules' text stands */ }
+    for (const c of calls) c.resolve(picks ? picks.slice(c.start, c.start + c.len) : null);
+    await Promise.all(resolvers);
+    if (picks) {
+      for (const c of calls) {
+        c.job.text = E.renderPieces(c.job.r.pieces);
+        c.job.ranked = true;
+      }
+    }
+  }
+
+  // Pages started in background find-indexing mode that can be promoted to
+  // foreground priority immediately if the user jumps to them.
+  const bgInFlight = new Map();
+  function promotePage(idx) {
+    bgInFlight.get(idx)?.();
+    browser.runtime.sendMessage({ type: 'rank-promote', page: idx }).catch(() => {});
+  }
+
   // reply(answer): the page's edits; redraw(answer): better edits after it was drawn
-  async function convertPage({ page: idx, items, view }, reply, redraw) {
+  async function convertPage({ page: idx, items, view, bg = false }, reply, redraw) {
     const E = await engine();
     settings ||= await loadSettings();
     const pageText = composeText(items.map(it => it.str).join(' '));
@@ -686,19 +776,24 @@ globalThis.HD_PDFTEXT = (() => {
     let answered = false;
     // A final answer carries the page's list of changes (a cache may keep it);
     // one given before the model has spoken does not.
-    const answer = (version, final) => { answered = true; reply({ edits: editsNow(), version, ...(final ? { changes: perPage.get(idx) } : {}) }); };
+    const answer = (version, final) => {
+      if (answered) return;
+      answered = true;
+      reply({ edits: editsNow(), version, ...(final ? { changes: perPage.get(idx) } : {}) });
+    };
     if (!choices) { tally(idx, jobs); answer(1, true); return; }
-    // The model settles the rest; the page waits for it a moment, so it is
-    // drawn once, and is drawn again if the model takes longer.
-    const timer = setTimeout(() => answer(1), 2500);
-    for (const j of jobs) {
-      if (!j.r.pieces.some(p => typeof p === 'object')) continue;
-      try {
-        await E.resolve(j.r.pieces, rankJobs => browser.runtime.sendMessage({ type: 'rank', jobs: rankJobs }));
-        j.text = E.renderPieces(j.r.pieces);
-        j.ranked = true;
-      } catch { /* background not available: the rules' text stands */ }
-    }
+    // Foreground pages wait briefly so they draw once with model picks, falling
+    // back to rules-only if the model takes longer. Background find-layer pages
+    // finish one at a time without spawning a backlog unless promoted to foreground.
+    let timer = null;
+    const armFallback = () => {
+      if (timer || answered) return;
+      timer = setTimeout(() => { tally(idx, jobs); answer(1, false); }, 1200);
+    };
+    if (!bg) armFallback();
+    else bgInFlight.set(idx, armFallback);
+    await resolvePageJobs(E, jobs, { priority: bg ? 0 : 1, page: idx });
+    bgInFlight.delete(idx);
     clearTimeout(timer);
     tally(idx, jobs);
     if (!answered) answer(2, true);
@@ -806,5 +901,5 @@ globalThis.HD_PDFTEXT = (() => {
     browser.storage.onChanged.addListener((ch, area) => { if (area === 'local' && 'highlight' in ch) set(ch.highlight.newValue); });
   }
 
-  return { convertPage, remember, highlights, status: () => ({ count, mode: settings?.mode || 'hamburg' }) };
+  return { convertPage, promotePage, remember, highlights, status: () => ({ count, mode: settings?.mode || 'hamburg' }) };
 })();

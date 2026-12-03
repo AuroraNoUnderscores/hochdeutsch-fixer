@@ -213,6 +213,7 @@
       const reply = data => document.dispatchEvent(new page.CustomEvent('hdfx-pdf-res', toPage({ detail: JSON.stringify({ id, data }) })));
       const redraw = data => document.dispatchEvent(new page.CustomEvent('hdfx-pdf-redraw', toPage({ detail: JSON.stringify(data) })));
       if (type === 'page') HD_PDFTEXT.convertPage(payload, reply, redraw).catch(err => { console.error('[Hochdeutsch-Fixer]', err); reply({ edits: [], version: 0 }); });
+      if (type === 'promote') HD_PDFTEXT.promotePage?.(payload.page);
     });
 
     browser.runtime.onMessage.addListener(msg => {

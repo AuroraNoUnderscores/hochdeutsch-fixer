@@ -7,7 +7,7 @@
 //   pdfview.js (the content script) for the page's converted text, then swaps
 //   the glyphs of changed words as they are drawn and the words in the text
 //   layer used for selecting, copying and finding.
-import { textStream, onRedraw, highlightLayer } from './pdfhooks.mjs';
+import { textStream, onRedraw, highlightLayer, waitForForegroundIdle } from './pdfhooks.mjs';
 
 const BASE = new URL('pdfjs/', import.meta.url).href;
 globalThis.__hdfxBase = BASE;
@@ -331,7 +331,7 @@ async function buildFindLayer(view) {
   const div = document.createElement('div');
   div.className = 'textLayer ' + FIND;
   setLayerDimensions(div, view.viewport);
-  const layer = new TextLayer({ textContentSource: textStream(view.pdfPage, { includeMarkedContent: true, disableNormalization: true }), container: div, viewport: view.viewport });
+  const layer = new TextLayer({ textContentSource: textStream(view.pdfPage, { includeMarkedContent: true, disableNormalization: true, __hdfxBg: true }), container: div, viewport: view.viewport });
   await layer.render();
   if (ownLayer(view)) return;            // pdf.js was faster
   view.div.append(div);
@@ -345,6 +345,7 @@ async function pumpFind() {
   findBusy = true;
   const viewer = globalThis.PDFViewerApplication?.pdfViewer;
   while (findQueue.length && viewer) {
+    await waitForForegroundIdle();
     const idx = findQueue.shift();
     const view = viewer.getPageView(idx);
     try { if (view) await buildFindLayer(view); } catch (err) { console.error('[Hochdeutsch-Fixer]', err); }
@@ -353,13 +354,25 @@ async function pumpFind() {
   findBusy = false;
 }
 
-function queueAll() {
+function resortFindQueue() {
   const viewer = globalThis.PDFViewerApplication?.pdfViewer;
-  if (!viewer?.pagesCount) return;
+  if (!viewer || !findQueue.length) return;
   const cur = (viewer.currentPageNumber || 1) - 1;
-  // nearby pages first
-  findQueue = [...Array(viewer.pagesCount).keys()].sort((a, b) => Math.abs(a - cur) - Math.abs(b - cur));
-  pumpFind();
+  findQueue.sort((a, b) => Math.abs(a - cur) - Math.abs(b - cur));
+}
+
+let queueTimer = 0;
+function queueAll(delay = 0) {
+  clearTimeout(queueTimer);
+  const go = () => {
+    const viewer = globalThis.PDFViewerApplication?.pdfViewer;
+    if (!viewer?.pagesCount) return;
+    const cur = (viewer.currentPageNumber || 1) - 1;
+    // nearby pages first
+    findQueue = [...Array(viewer.pagesCount).keys()].sort((a, b) => Math.abs(a - cur) - Math.abs(b - cur));
+    pumpFind();
+  };
+  if (delay) queueTimer = setTimeout(go, delay); else go();
 }
 
 function dropFindLayers() {
@@ -371,7 +384,8 @@ function dropFindLayers() {
   const app = globalThis.PDFViewerApplication;
   if (!app?.eventBus) { setTimeout(watchViewer, 50); return; }
   const bus = app.eventBus;
-  bus.on('pagesloaded', queueAll);
+  bus.on('pagesloaded', () => queueAll(1000));
+  bus.on('pagechanging', resortFindQueue);
   bus.on('textlayerrendered', ({ pageNumber, source }) => {
     if (source?.textLayer?.div) highlightLayer(source.textLayer.div, pageNumber - 1);
     const ours = findLayers.get(pageNumber - 1);
@@ -382,15 +396,15 @@ function dropFindLayers() {
     findLayers.delete(pageNumber - 1);
   });
   // a new zoom gives every page new dimensions; pdf.js's own layers follow, these are made again
-  bus.on('scalechanging', () => { dropFindLayers(); setTimeout(queueAll, 300); });
-  bus.on('rotationchanging', () => { dropFindLayers(); setTimeout(queueAll, 300); });
+  bus.on('scalechanging', () => { dropFindLayers(); queueAll(300); });
+  bus.on('rotationchanging', () => { dropFindLayers(); queueAll(300); });
   // pdf.js may drop a far-away page's layer to save memory; then this page needs ours again
   new MutationObserver(muts => {
     for (const m of muts) for (const n of m.removedNodes)
       if (n.nodeType === 1 && n.classList.contains('textLayer') && !n.classList.contains(FIND)) {
         const page = m.target.closest?.('.page');
         const idx = page ? +page.dataset.pageNumber - 1 : -1;
-        if (idx >= 0 && !findQueue.includes(idx)) { findQueue.push(idx); pumpFind(); }
+        if (idx >= 0 && !findQueue.includes(idx)) { findQueue.push(idx); resortFindQueue(); pumpFind(); }
       }
   }).observe(document.getElementById('viewer') || document.body, { childList: true, subtree: true });
 })();

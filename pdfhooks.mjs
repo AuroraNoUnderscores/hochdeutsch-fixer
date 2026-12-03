@@ -174,22 +174,54 @@ function scanned(page) {
   return scanCheck;
 }
 
-function prepare(page) {
+const fgPages = new Set();
+const bgPending = new Set();
+let fgWaiters = [];
+function clearFg(idx) {
+  if (!fgPages.delete(idx) || fgPages.size) return;
+  const w = fgWaiters;
+  fgWaiters = [];
+  for (const fn of w) fn();
+}
+function waitForForegroundIdle() {
+  if (!fgPages.size) return Promise.resolve();
+  return new Promise(resolve => fgWaiters.push(resolve));
+}
+
+function prepare(page, { bg = false } = {}) {
   const idx = page._pageIndex;
+  if (!bg && bgPending.delete(idx)) {
+    fgPages.add(idx);
+    tell('promote', { page: idx });
+  }
   if (!pages.has(idx)) {
+    if (bg) bgPending.add(idx);
+    else fgPages.add(idx);
     pages.set(idx, (async () => {
       await loadFaces();
       if (await scanned(page)) tell('image-only', {});
       const tc = await page.getTextContent({ __hdfxRaw: true, disableNormalization: true });
       const items = tc.items.filter(it => typeof it.str === 'string');
       const lite = items.map(it => ({ str: it.str, eol: !!it.hasEOL, t: it.transform, w: it.width, h: it.height, f: it.fontName, ff: tc.styles[it.fontName]?.fontFamily }));
-      const { edits = [], version = 0 } = (await ask('page', { page: idx, items: lite, view: page.view })) || {};
+      const { edits = [], version = 0 } = (await ask('page', { page: idx, items: lite, view: page.view, bg })) || {};
       const state = { items, edits, version, view: page.view, ...buildKeys(items, edits) };
       ready.set(idx, state);
       return state;
-    })().catch(err => { console.error('[Hochdeutsch-Fixer]', err); return null; }));
+    })().catch(err => { console.error('[Hochdeutsch-Fixer]', err); return null; })
+      .finally(() => { bgPending.delete(idx); clearFg(idx); }));
   }
   return pages.get(idx).then(() => undefined);
+}
+
+function sameEdits(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    if (x.i !== y.i || x.s !== y.s || x.e !== y.e || x.t !== y.t) return false;
+    if (Boolean(x.line) !== Boolean(y.line)) return false;
+    if (x.line && JSON.stringify(x.line) !== JSON.stringify(y.line)) return false;
+  }
+  return true;
 }
 
 // Model results can come after a page was first drawn; then the viewer draws
@@ -199,9 +231,12 @@ export const onRedraw = fn => redrawers.push(fn);
 function redraw({ page: idx, edits, version }) {
   const old = ready.get(idx);
   if (!old || old.version >= version) return;
+  const unchanged = sameEdits(old.edits, edits);
   const state = { items: old.items, edits, version, view: old.view, ...buildKeys(old.items, edits) };
+  if (unchanged && old.drawn) state.drawn = old.drawn;
   ready.set(idx, state);
   pages.set(idx, Promise.resolve(state));
+  if (unchanged) { paint(); return; }
   for (const fn of redrawers) fn(idx);
 }
 
@@ -949,13 +984,14 @@ function layerItems(state) {
 }
 
 // The text layer (selection, copy, find) and anything else reading text.
-function textStream(page, opts) {
-  const raw = page.streamTextContent({ ...opts, __hdfxRaw: true });
+function textStream(page, opts = {}) {
+  const { __hdfxBg = false, ...rawOpts } = opts;
+  const raw = page.streamTextContent({ ...rawOpts, __hdfxRaw: true });
   const reader = raw.getReader();
   let n = 0, state = null;
   return new ReadableStream({
     async start() {
-      await prepare(page);
+      await prepare(page, { bg: __hdfxBg });
       state = ready.get(page._pageIndex);
     },
     async pull(controller) {
@@ -1219,4 +1255,4 @@ function armHover() {
 }
 
 globalThis.__hdfx = { prepare, canvas, textStream };
-export { prepare, canvas, textStream, highlightLayer };
+export { prepare, canvas, textStream, highlightLayer, waitForForegroundIdle };

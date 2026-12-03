@@ -12,8 +12,10 @@ function note(entry) {
   log.unshift(entry);
   log.length = Math.min(log.length, 20);
 }
-let chain = Promise.resolve();
 let started = null;
+const rankQueue = [];
+let rankRunning = false;
+let rankSeq = 0;
 
 // Per-tab generation counter so queued LLM jobs from a closed or reloaded tab
 // (especially a long PDF) are dropped immediately instead of choking the
@@ -45,53 +47,107 @@ function ensure() {
   return started;
 }
 
-async function rank(jobs, sender) {
+const isStaleTask = t => t.tabId != null && (tabEpoch.get(t.tabId) || 0) !== t.epoch;
+
+// Pick the next queued task: highest priority first; among foreground tasks
+// (priority > 0), newest first (LIFO) so jumping to a later chapter wins over
+// pages the reader scrolled past; among background tasks, oldest first.
+function nextRankTask() {
+  for (let i = rankQueue.length - 1; i >= 0; i--) {
+    if (isStaleTask(rankQueue[i])) rankQueue.splice(i, 1)[0].resolve(null);
+  }
+  if (!rankQueue.length) return null;
+  let best = 0;
+  for (let i = 1; i < rankQueue.length; i++) {
+    const a = rankQueue[i], b = rankQueue[best];
+    if (a.priority !== b.priority) { if (a.priority > b.priority) best = i; }
+    else if (a.priority > 0 ? a.seq > b.seq : a.seq < b.seq) best = i;
+  }
+  return rankQueue.splice(best, 1)[0];
+}
+
+function promoteRank(tabId, page) {
+  if (tabId == null || page == null) return;
+  for (const t of rankQueue) {
+    if (t.tabId === tabId && t.page === page && t.priority < 1) {
+      t.priority = 1;
+      t.seq = ++rankSeq;
+    }
+  }
+}
+
+async function runRankJob(j, general) {
+  if (j.type === 'eszett') {                        // ss/ß for a whole text, one pass
+    const r = await eszett(j.text, j.offsets, j.spans);
+    state.decided += j.offsets.length;
+    return r;
+  }
+  if (!general) return null;
+  const key = j.cf && j.key ? j.key : JSON.stringify([j.texts, j.def, j.conf]);
+  if (cache.has(key)) return cache.get(key);
+  const scores = await score(j.texts);
+  let best = scores.indexOf(Math.max(...scores));
+  // Only overrule the rules when clearly better; a near-tie keeps their
+  // default, which is what stops confident-sounding nonsense.
+  const def = j.def ?? 0;
+  const margin = scores[best] - scores[def];
+  const shy = best !== def && margin < (j.conf ?? 0);
+  if (shy) best = def;
+  if (j.opts && (best !== def || shy)) note({
+    from: j.opts[def], to: j.opts[shy ? scores.indexOf(Math.max(...scores)) : best],
+    margin: +margin.toFixed(1), kept: shy,
+  });
+  cache.set(key, best);
+  if (cache.size > 20000) cache.delete(cache.keys().next().value);
+  state.decided++;
+  return best;
+}
+
+async function pumpRankQueue() {
+  if (rankRunning) return;
+  rankRunning = true;
+  try {
+    let task;
+    while ((task = nextRankTask())) {
+      try {
+        let preempted = false;
+        while (task.at < task.jobs.length) {
+          if (isStaleTask(task)) { task.resolve(null); preempted = true; break; }
+          await waitForNativeIdle();
+          if (isStaleTask(task)) { task.resolve(null); preempted = true; break; }
+          if (task.priority === 0 && rankQueue.some(t => t.priority > 0 && !isStaleTask(t))) {
+            rankQueue.push(task);
+            preempted = true;
+            break;
+          }
+          task.picks.push(await runRankJob(task.jobs[task.at++], task.general));
+          await yieldTick();
+        }
+        if (!preempted) task.resolve(task.picks);
+      } catch (e) {
+        console.error('[Hochdeutsch-Fixer]', e);
+        task.resolve(null);
+      }
+    }
+  } finally {
+    rankRunning = false;
+    if (rankQueue.length) pumpRankQueue();
+  }
+}
+
+async function rank(jobs, sender, { priority = 1, page = null } = {}) {
   const { llm = true } = await browser.storage.local.get('llm');
   if (!llm) return null;
   const tabId = sender?.tab?.id;
   const epoch = tabId != null ? (tabEpoch.get(tabId) || 0) : null;
-  const isStale = () => tabId != null && (tabEpoch.get(tabId) || 0) !== epoch;
   // The general model downloads; if it cannot (offline, blocked), the bundled
   // eszett model still decides ss/ß and names, and the rules' defaults stand.
   let general = true;
   if (jobs.some(j => j.type !== 'eszett')) await ensure().catch(() => { general = false; });
-  chain = chain.then(async () => {
-    if (isStale()) return null;
-    const picks = [];
-    for (const j of jobs) {
-      if (isStale()) return null;
-      await waitForNativeIdle();
-      if (isStale()) return null;
-      if (j.type === 'eszett') {                        // ss/ß for a whole text, one pass
-        picks.push(await eszett(j.text, j.offsets, j.spans));
-        state.decided += j.offsets.length;
-        await yieldTick();
-        continue;
-      }
-      if (!general) { picks.push(null); continue; }
-      const key = j.cf && j.key ? j.key : JSON.stringify([j.texts, j.def, j.conf]);
-      if (cache.has(key)) { picks.push(cache.get(key)); continue; }
-      const scores = await score(j.texts);
-      let best = scores.indexOf(Math.max(...scores));
-      // Only overrule the rules when clearly better; a near-tie keeps their
-      // default, which is what stops confident-sounding nonsense.
-      const def = j.def ?? 0;
-      const margin = scores[best] - scores[def];
-      const shy = best !== def && margin < (j.conf ?? 0);
-      if (shy) best = def;
-      if (j.opts && (best !== def || shy)) note({
-        from: j.opts[def], to: j.opts[shy ? scores.indexOf(Math.max(...scores)) : best],
-        margin: +margin.toFixed(1), kept: shy,
-      });
-      cache.set(key, best);
-      if (cache.size > 20000) cache.delete(cache.keys().next().value);
-      state.decided++;
-      picks.push(best);
-      await yieldTick();
-    }
-    return picks;
-  }).catch(e => { console.error('[Hochdeutsch-Fixer]', e); return null; });
-  return chain;
+  return new Promise(resolve => {
+    rankQueue.push({ jobs, priority, page, tabId, epoch, seq: ++rankSeq, general, at: 0, picks: [], resolve });
+    pumpRankQueue();
+  });
 }
 
 // What each frame of each tab has changed. The popup talks only to the top
@@ -133,7 +189,8 @@ function tabTotal(id) {
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.type === 'count') { noteCount(sender, msg); return; }
   if (msg?.type === 'tab-count') return Promise.resolve(tabTotal(msg.tabId));
-  if (msg?.type === 'rank') return rank(msg.jobs, sender);
+  if (msg?.type === 'rank') return rank(msg.jobs, sender, { priority: msg.priority ?? 1, page: msg.page ?? null });
+  if (msg?.type === 'rank-promote') { promoteRank(sender.tab?.id, msg.page); return Promise.resolve(true); }
   if (msg?.type === 'llm-status') return Promise.resolve({ ...state, log: log.slice(0, 5) });
   if (msg?.type === 'llm-load') { ensure().catch(() => {}); return Promise.resolve(true); }
   if (msg?.type === 'pdf-verify') return Promise.resolve(pdfVerify(msg.token, sender));
