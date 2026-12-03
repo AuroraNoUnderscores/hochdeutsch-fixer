@@ -568,6 +568,7 @@ globalThis.HD_DICT = {
     'mässig', 'gemäss', 'strauss', 'preuss', 'dreiss',
     'massnahm', 'massstab', 'massgeb', 'massgeschn', 'massvoll', 'massband',
     'masseinheit', 'masshalt', 'massanzug', 'massarbeit', 'ausmass', 'bussgeld',
+    'folgendermass', 'einigermass', 'gewissermass', 'bekanntermass', 'zugegebenermass', 'gleichermass',
   ],
 
   // Common words whose ss is correct in Germany too; skipped to save model calls.
@@ -603,6 +604,7 @@ globalThis.HD_DICT = {
   ssWords: {
     sass: 'saß', sassen: 'saßen', besass: 'besaß', besassen: 'besaßen', vergass: 'vergaß',
     vergassen: 'vergaßen', frass: 'fraß', frassen: 'fraßen', assen: 'aßen', mass: 'maß', Mass: 'Maß',
+    dermassen: 'dermaßen', Dermassen: 'Dermaßen',
   },
 
   ssCase: {

@@ -141,5 +141,47 @@ const text = edits => edits.filter(e => e.t).map(e => e.t).join(' ');
   check('a table keeps its cells', JSON.stringify(apply(items, await run(items))) === JSON.stringify(['Fahrrad', 'Bürgersteig', 'Angebot', 'Krankenhaus']), JSON.stringify(apply(items, await run(items))));
 }
 
+// 7. LaTeX math accents (`\hat O` across roman and math-italic fonts), Unicode
+//    ligatures (`ﬀ`, `ﬁ`, `ﬂ`), and hyphenated `ss -> ß` words in reflow.
+{
+  const mathItems = [
+    { str: 'Gilt [', eol: false, t: [11, 0, 0, 11, 50, 700], w: 28, h: 11, f: 'cmr10', ff: 'serif' },
+    { str: 'ˆ', eol: false, t: [11, 0, 0, 11, 78, 702.7], w: 5, h: 11, f: 'cmr10', ff: 'serif' },
+    { str: 'O,', eol: false, t: [11, 0, 0, 11, 78, 700], w: 11, h: 11, f: 'cmmi10', ff: 'serif' },
+    { str: '] f¨', eol: false, t: [11, 0, 0, 11, 92, 700], w: 15, h: 11, f: 'cmr10', ff: 'serif' },
+    { str: 'ur die Gr¨', eol: false, t: [11, 0, 0, 11, 107, 700], w: 45, h: 11, f: 'cmr10', ff: 'serif' },
+    { str: 'osse.', eol: true, t: [11, 0, 0, 11, 152, 700], w: 25, h: 11, f: 'cmr10', ff: 'serif' },
+  ];
+  const mathEdits = await new Promise(resolve => T.convertPage({ page: 20, items: mathItems, view: [0, 0, 600, 800] }, ({ edits }) => resolve(edits), () => {}));
+  const mathAfter = mathItems.map((it, i) => {
+    let s = it.str;
+    for (const e of mathEdits.filter(e => e.i === i).sort((a, b) => b.s - a.s)) s = s.slice(0, e.s) + e.t + s.slice(e.e);
+    return s;
+  });
+  check('cross-font math \\hat O is not composed into Ô, while prose Gr¨osse becomes Größe',
+    mathAfter[1] === 'ˆ' && mathAfter[2] === 'O,' && mathAfter.join('').endsWith('Größe.'),
+    JSON.stringify(mathAfter));
+
+  const ligEdits = await new Promise(resolve => {
+    const items = [{ str: 'Die O\ufb00erte \ufb02iesst de\ufb01niert.', eol: true, t: [12, 0, 0, 12, 50, 700], w: 200, h: 12, f: 'f1', ff: 'serif' }];
+    T.convertPage({ page: 21, items, view: [0, 0, 600, 800] }, ({ edits }) => resolve(edits), () => {});
+  });
+  check('Unicode ligatures (ﬀ, ﬁ, ﬂ) are decomposed and converted', text(ligEdits) === 'Das Angebot fließt definiert.', text(ligEdits));
+
+  const hyphEdits = await new Promise(resolve => {
+    const l0 = 'Die Offerte wird hier in der Praxis aus-';
+    const l1 = 'schliesslich genau beschrieben.';
+    const items = [
+      { str: l0, eol: true, t: [12, 0, 0, 12, 50, 700], w: 200, h: 12, f: 'f1', ff: 'serif' },
+      { str: l1, eol: true, t: [12, 0, 0, 12, 50, 685], w: 155, h: 12, f: 'f1', ff: 'serif' },
+    ];
+    T.convertPage({ page: 22, items, view: [0, 0, 600, 800] }, ({ edits }) => resolve(edits), () => {});
+  });
+  const hyphLines = hyphEdits.filter(e => e.line).map(e => e.t);
+  check('reflow preserves LaTeX hyphenation on changed ss -> ß word ("aus-" / "schließlich")',
+    hyphLines[0]?.endsWith('aus-') && hyphLines[1]?.startsWith('schließlich '),
+    JSON.stringify(hyphLines));
+}
+
 console.log(failures ? `\n${failures} failed` : '\nall passed');
 process.exitCode = failures ? 1 : 0;

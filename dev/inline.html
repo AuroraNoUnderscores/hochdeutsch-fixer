@@ -41,6 +41,7 @@
 <p id="p3">Er schreibt seinem <i>Mami</i> jeden Sonntag einen langen Brief.</p>
 <p id="p4">Das <i>Velo</i> bedeutet mir seit Jahren sehr viel im Alltag.</p>
 <p id="p5">Ein <i>neues</i> Velo (mit Licht) steht draussen vor dem Haus.</p>
+<p id="p6">Auf dem Trottoir gilt <span class="katex"><span class="mord">Mass = Velo</span></span> sowie <math><mi>Strasse</mi></math> und <mjx-container><span>Offerte</span></mjx-container> im Alltag.</p>
 </div>
 <!-- words named, each paragraph its own block (long enough to be its own context) -->
 <div id="names">
@@ -132,6 +133,9 @@
     check('"schreibt seinem <i>Mami</i>" stresses rather than names', inner('p3', 'i'), 'Mama');
     check('"Das <i>Velo</i> bedeutet mir viel" stresses rather than names', inner('p4', 'i'), 'Fahrrad');
     check('parenthesis after italic does not make it a mention', text('p5'), 'Ein neues Fahrrad (mit Licht) steht draußen vor dem Haus.');
+    check('rendered LaTeX math (.katex, <math>, mjx-container) is left untouched while prose around it converts',
+      [text('p6'), inner('p6', '.katex,math,mjx-container')].join(' :: '),
+      'Auf dem Bürgersteig gilt Mass = Velo sowie Strasse und Offerte im Alltag. :: Mass = Velo|Strasse|Offerte');
     check('a list of words in italics names them', inner('r', 'em'), 'Velo|Trottoir|Glace');
     check('a word in quotation marks and italics is named', inner('s', 'i'), 'Velo');
     check('a word in italics that "heisst" something is named', inner('t', 'i'), 'Spital');

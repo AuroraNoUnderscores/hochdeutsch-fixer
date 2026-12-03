@@ -204,6 +204,115 @@
     return repl;
   }
 
+  // ---------- shared text diff & word-splitting utilities ----------
+
+  const TOKEN = /\p{L}+|\p{N}+(?:['’.,]\p{N}+)*|\s+|[^\p{L}\p{N}\s]/gu;   // 1'250'000 is one token
+  const DIFF_RESYNC = 3;     // tokens that must match again after a change
+  const DIFF_REACH = 40;     // how far, in tokens, a change may reach on either side
+
+  // Split a word's replacement where the original was split ("Vel" "o").
+  function splitAt(orig, repl, at) {
+    let prefix = 0;
+    while (prefix < orig.length && prefix < repl.length && orig[prefix] === repl[prefix]) prefix++;
+    let suffix = 0;
+    while (
+      suffix < orig.length - prefix &&
+      suffix < repl.length - prefix &&
+      orig[orig.length - 1 - suffix] === repl[repl.length - 1 - suffix]
+    ) {
+      suffix++;
+    }
+    if (at <= prefix) return at;
+    if (at >= orig.length - suffix) return repl.length - (orig.length - at);
+    return prefix;
+  }
+
+  // Word-level differences between original text `a` and converted text `b`.
+  // Rewrites are local (a word, an article with its noun, a particle moved to
+  // the clause end), so after a mismatch the next few matching tokens are
+  // searched for nearby.
+  function tokenDiff(a, b) {
+    const origTokens = [...a.matchAll(TOKEN)];
+    const convTokens = [...b.matchAll(TOKEN)];
+    const out = [];
+    let i = 0, j = 0;
+
+    const tokensMatchFrom = (p, q) => {
+      for (let k = 0; k < DIFF_RESYNC; k++) {
+        if (p + k >= origTokens.length && q + k >= convTokens.length) return true;
+        if (origTokens[p + k]?.[0] !== convTokens[q + k]?.[0]) return false;
+      }
+      return true;
+    };
+
+    while (i < origTokens.length || j < convTokens.length) {
+      if (i < origTokens.length && j < convTokens.length && origTokens[i][0] === convTokens[j][0]) {
+        i++;
+        j++;
+        continue;
+      }
+      let best = null;
+      for (let dist = 1; dist <= 2 * DIFF_REACH && !best; dist++) {
+        const minDi = Math.max(0, dist - DIFF_REACH);
+        const maxDi = Math.min(dist, DIFF_REACH);
+        for (let di = minDi; di <= maxDi; di++) {
+          const dj = dist - di;
+          if (i + di <= origTokens.length && j + dj <= convTokens.length && tokensMatchFrom(i + di, j + dj)) {
+            best = [di, dj];
+            break;
+          }
+        }
+      }
+      const [di, dj] = best || [origTokens.length - i, convTokens.length - j];
+      const rawFrom = origTokens.slice(i, i + di).map(m => m[0]).join('');
+      const rawTo = convTokens.slice(j, j + dj).map(m => m[0]).join('');
+
+      let i0 = i, j0 = j;
+      // A bare insertion or deletion ("… nach Bern" -> "… nach Bern um") reads
+      // better with the word before it.
+      if ((!rawFrom.trim() || !rawTo.trim()) && (rawFrom.trim() || rawTo.trim()) && i0 > 0 && j0 > 0) {
+        let back = 1;
+        while (i0 - back > 0 && j0 - back > 0 && /^\s+$/.test(origTokens[i0 - back][0])) back++;
+        if (i0 >= back && j0 >= back) {
+          i0 -= back;
+          j0 -= back;
+        }
+      }
+
+      while (i0 < i + di && j0 < j + dj && /^\s+$/.test(origTokens[i0][0]) && /^\s+$/.test(convTokens[j0][0])) {
+        i0++;
+        j0++;
+      }
+      let i1 = i + di, j1 = j + dj;
+      while (i1 > i0 && j1 > j0 && /^\s+$/.test(origTokens[i1 - 1][0]) && /^\s+$/.test(convTokens[j1 - 1][0])) {
+        i1--;
+        j1--;
+      }
+
+      const origStart = i1 > i0 ? origTokens[i0].index : (origTokens[i]?.index ?? a.length);
+      const origEnd = i1 > i0 ? origTokens[i1 - 1].index + origTokens[i1 - 1][0].length : origStart;
+      const convSliceStart = j1 > j0 ? convTokens[j0].index : (convTokens[j]?.index ?? b.length);
+      const sliceFrom = a.slice(origStart, origEnd);
+      const sliceTo = convTokens.slice(j0, j1).map(m => m[0]).join('');
+      const lead = sliceTo.length - sliceTo.trimStart().length;
+
+      if (sliceFrom.trim() || sliceTo.trim()) {
+        out.push({
+          origStart,
+          origEnd,
+          convStart: convSliceStart + lead,
+          convEnd: convSliceStart + sliceTo.trimEnd().length,
+          from: sliceFrom.trim(),
+          to: sliceTo.trim(),
+          rawTo: sliceTo,
+        });
+      }
+      i += di;
+      j += dj;
+    }
+    return out;
+  }
+
   // ---------- dictionary tables (built once per mode) ----------
 
   function parseNoun(line) {
@@ -212,24 +321,50 @@
     const [sLemma, sG, sPl] = left.split('/');
     const [gFull, gG, gPl] = right.split('/');
     const gParts = gFull.split(' ');
+    const gLemma = gParts[gParts.length - 1];
     const flags = flagStr.split(' ').filter(Boolean);
-    const val = k => flags.find(f => f.startsWith(k + '='))?.slice(k.length + 1);
+    const flagValue = key => flags.find(f => f.startsWith(key + '='))?.slice(key.length + 1);
+
+    let swissPlurals;
+    if (sG === 'p') swissPlurals = [sLemma];
+    else if (sPl === '-') swissPlurals = [];
+    else swissPlurals = sPl.split(',');
+
+    let germanPlural;
+    if (gG === 'p') germanPlural = gLemma;
+    else if (gPl === '-') germanPlural = null;
+    else germanPlural = gPl;
+
     return {
-      sLemma, sG,
-      sPl: sG === 'p' ? [sLemma] : sPl === '-' ? [] : sPl.split(','),
-      gLemma: gParts[gParts.length - 1], gWords: gParts.slice(0, -1), gG,
-      gPl: gG === 'p' ? gParts[gParts.length - 1] : gPl === '-' ? null : gPl,
-      sWeak: flags.includes('sw'), gWeak: flags.includes('gw'), gGen: val('gen'), inAuf: flags.includes('auf'), gInv: flags.includes('inv'),
-      suffix: flags.includes('s'), except: val('x') && new RegExp(val('x')),
+      sLemma,
+      sG,
+      sPl: swissPlurals,
+      gLemma,
+      gWords: gParts.slice(0, -1),
+      gG,
+      gPl: germanPlural,
+      sWeak: flags.includes('sw'),
+      gWeak: flags.includes('gw'),
+      gGen: flagValue('gen'),
+      inAuf: flags.includes('auf'),
+      gInv: flags.includes('inv'),
+      suffix: flags.includes('s'),
+      except: flagValue('x') && new RegExp(flagValue('x')),
     };
   }
 
-  function nounForms(e) {
-    const f = new Set(e.sG === 'p' ? [] : [e.sLemma]);
-    if (e.sG === 'm' || e.sG === 'n') { f.add(e.sLemma + 's'); f.add(e.sLemma + 'es'); }
-    if (e.sWeak) f.add(e.sLemma + (e.sLemma.endsWith('e') ? 'n' : 'en'));
-    for (const p of e.sPl) { f.add(p); if (!/[ns]$/.test(p)) f.add(p + 'n'); }
-    return [...f].sort((a, b) => b.length - a.length);
+  function nounForms(entry) {
+    const forms = new Set(entry.sG === 'p' ? [] : [entry.sLemma]);
+    if (entry.sG === 'm' || entry.sG === 'n') {
+      forms.add(entry.sLemma + 's');
+      forms.add(entry.sLemma + 'es');
+    }
+    if (entry.sWeak) forms.add(entry.sLemma + (entry.sLemma.endsWith('e') ? 'n' : 'en'));
+    for (const plural of entry.sPl) {
+      forms.add(plural);
+      if (!/[ns]$/.test(plural)) forms.add(plural + 'n');
+    }
+    return [...forms].sort((a, b) => b.length - a.length);
   }
 
   const tableCache = {};
@@ -445,91 +580,140 @@
   const quoted = (tokens, i) =>
     OPEN_QUOTE.test(tokens[i - 1]?.s || '') && CLOSE_QUOTE.test(tokens[i + 1]?.s || '');
 
+  // Cues are judged on the sentence first, then the whole text, then the block
+  // around it. A long note holds several sentences and "Koffer" in one of them
+  // must not decide the spelling in another.
+  // Both at once ("Im Keller wurde ein neuer Estrich gegossen"): the one
+  // nearer the word.
+  function nearCueDistance(haystack, re, word) {
+    const at = haystack.indexOf(word);
+    const globalRe = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
+    let best = Infinity;
+    for (const m of haystack.matchAll(globalRe)) {
+      best = Math.min(best, at < 0 ? m.index : Math.abs(m.index - at));
+    }
+    return best;
+  }
+
+  function decideCue(cue, scopes, word) {
+    if (!cue) return null;
+    for (const hay of scopes) {
+      const pro = cue.pro?.test(hay);
+      const contra = cue.contra?.test(hay);
+      if (pro && contra) return nearCueDistance(hay, cue.pro, word) <= nearCueDistance(hay, cue.contra, word) ? 1 : 0;
+      if (pro) return 1;
+      if (contra) return 0;
+    }
+    return null;
+  }
+
+  function makeEszettPiece(t, tok, ruleWord, scopes, text) {
+    const w = tok.w;
+    const form = w.toLowerCase();
+    return {
+      kind: 'eszett',
+      word: w,
+      at: tok.at,
+      rule: ruleWord,
+      form,
+      name: [tok.at, tok.at + w.length],
+      cue: decideCue(t.ssCues.get(form), scopes, w),
+      // Mid-sentence, capitalisation fixes the word class, and for
+      // these words the word class fixes the spelling: "Aß" cannot
+      // exist. Only at a sentence start is it open.
+      fixed: !!D.ssCase?.[form] && !atSentenceStart(text, tok.at),
+      options: [...new Set([w, ruleWord])],
+      pick: ruleWord === w ? 0 : 1,
+    };
+  }
+
   function wordPass(t, text, tokens, { context, german }) {
     const haystack = (context ? context + ' ' : '') + text;
     joinedOf = { joined: haystack, parts: context ? [context, text] : [text] };
-    // Cues are judged on the sentence first, then the whole text, then the block
-    // around it. A long note holds several sentences and "Koffer" in one of them
-    // must not decide the spelling in another.
-    // Both at once ("Im Keller wurde ein neuer Estrich gegossen"): the one
-    // nearer the word.
-    const decide = (cue, sentence, word) => {
-      if (!cue) return null;
-      for (const hay of [sentence, text, haystack]) {
-        const pro = cue.pro?.test(hay), contra = cue.contra?.test(hay);
-        if (pro && contra) return near(hay, cue.pro, word) <= near(hay, cue.contra, word) ? 1 : 0;
-        if (pro) return 1;
-        if (contra) return 0;
-      }
-      return null;
-    };
-    const near = (hay, re, word) => {
-      const at = hay.indexOf(word);
-      let best = Infinity;
-      for (const m of hay.matchAll(new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g')))
-        best = Math.min(best, at < 0 ? m.index : Math.abs(m.index - at));
-      return best;
-    };
     const spans = metaSentences(t, text, priorOf(t, context, text));
     const foreign = foreignRuns(t, tokens);
     let span = 0;
     // where the token's sentence starts: after the last . ! or ? before it,
     // tracked as the tokens go (searching back from each made a paragraph quadratic)
     let scan = 0, stop = -1;
+
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       if (!tok.w || quoted(tokens, i) || foreign.has(i)) continue;
       while (span < spans.length - 1 && tok.at >= spans[span].end) span++;
       if (spans[span]?.meta) continue; // this sentence is explaining a word, or English
+
       const sentence = text.slice(span ? spans[span - 1].end : 0, spans[span]?.end ?? text.length);
+      const scopes = [sentence, text, haystack];
       const w = tok.w;
+      const lower = w.toLowerCase();
+
       const noun = findNoun(t, w);
       if (noun) {
         tok.noun = noun;
         // a word German also uses, with a topic that settles its sense ("Risse im
         // Estrich" is screed, "Kisten auf dem Estrich" an attic)
-        tok.cue = decide(t.cues.get(w.toLowerCase()), sentence, w);
+        tok.cue = decideCue(t.cues.get(lower), scopes, w);
         continue;
       }
+
       const end = tok.at + w.length;
-      for (; scan <= tok.at; scan++) { const c = text.charCodeAt(scan); if (c === 46 || c === 33 || c === 63) stop = scan; }
+      for (; scan <= tok.at; scan++) {
+        const c = text.charCodeAt(scan);
+        if (c === 46 || c === 33 || c === 63) stop = scan;
+      }
       const start = stop + 1;
+
       // "Ich bin pressiert" is "in Eile", "Es pressiert" is "Es eilt".
       const pred = D.predicative?.[w];
-      if (pred && SEIN.test(text.slice(start, tok.at).split(/[,;:]/).pop())) { tok.s = pred; continue; }
+      if (pred && SEIN.test(text.slice(start, tok.at).split(/[,;:]/).pop())) {
+        tok.s = pred;
+        continue;
+      }
+
       const hit = lookup(t, w);
-      if (hit !== undefined) { tok.s = matchCase(w, hit); if (!(GREETINGS.has(w.toLowerCase()) && atSentenceStart(text, tok.at))) nameable(tok); continue; }
+      if (hit !== undefined) {
+        tok.s = matchCase(w, hit);
+        if (!(GREETINGS.has(lower) && atSentenceStart(text, tok.at))) nameable(tok);
+        continue;
+      }
+
       const v = verb(t, w, text.slice(start, tok.at), text.slice(end, end + 40));
-      if (v !== undefined) { if (typeof v === 'string') tok.s = v; else tok.piece = v; continue; }
+      if (v !== undefined) {
+        if (typeof v === 'string') tok.s = v;
+        else tok.piece = v;
+        continue;
+      }
+
       if (t.amb.has(w)) {
-        const verdict = decide(t.cues.get(w.toLowerCase()), sentence, w);
+        const verdict = decideCue(t.cues.get(lower), scopes, w);
         if (verdict === 1) tok.s = t.amb.get(w);          // topic settles it
         else if (verdict === null) tok.piece = { options: [w, t.amb.get(w)], pick: 0, conf: CONF.word }; // ask the model
         continue;
       }
-      const lower = w.toLowerCase();
-      if (D.zuegeln.finite[lower] || D.zuegeln.participle[lower]) { tok.zuegeln = true; continue; }
+
+      if (D.zuegeln.finite[lower] || D.zuegeln.participle[lower]) {
+        tok.zuegeln = true;
+        continue;
+      }
+
       const compounded = compound(t, w);
       // Text that already spells ß chose every ss itself.
-      const rule = german ? compounded : ssRule(t, w, compounded, tok, text, haystack, sentence, decide);
+      const rule = german ? compounded : ssRule(t, w, compounded, tok, text, haystack, scopes);
       // Every "ss" goes to the fine-tuned model (training/), which decides them
       // from context; the rules' answer is shown first and stands wherever the
       // model is off, unsure, or the word was rebuilt from a Swiss compound.
       if (!german && compounded == null && !allCaps(w) && /ss/.test(w) && !contrasted(haystack, w, w.replace(/ss/g, 'ß'))) {
         const ruleWord = typeof rule === 'string' ? rule : w;
-        const form = w.toLowerCase();
-        tok.piece = { kind: 'eszett', word: w, at: tok.at, rule: ruleWord, form,
-                      name: [tok.at, tok.at + w.length],
-                      cue: decide(t.ssCues.get(form), sentence, w),
-                      // Mid-sentence, capitalisation fixes the word class, and for
-                      // these words the word class fixes the spelling: "Aß" cannot
-                      // exist. Only at a sentence start is it open.
-                      fixed: !!D.ssCase?.[form] && !atSentenceStart(text, tok.at),
-                      options: [...new Set([w, ruleWord])], pick: ruleWord === w ? 0 : 1 };
+        tok.piece = makeEszettPiece(t, tok, ruleWord, scopes, text);
         continue;
       }
-      if (typeof rule === 'string') { tok.s = rule; nameable(tok); }
-      else if (rule) tok.piece = rule;
+      if (typeof rule === 'string') {
+        tok.s = rule;
+        nameable(tok);
+      } else if (rule) {
+        tok.piece = rule;
+      }
     }
   }
 
@@ -562,7 +746,7 @@
 
   // What the rules alone make of an ss-word: a replacement string, a choice for
   // the general model, or null to leave it.
-  function ssRule(t, w, compounded, tok, text, haystack, sentence, decide) {
+  function ssRule(t, w, compounded, tok, text, haystack, scopes) {
     if (D.ssWords?.[w]) return D.ssWords[w];
     const cased = D.ssCase?.[w.toLowerCase()];
     if (cased) {
@@ -578,7 +762,7 @@
     if (!c || c.options.some(o => o !== w && contrasted(haystack, w, o))) return null;
     // "die Masse des Fensters" is about measurements, "die Masse strömte" is a
     // crowd. The topic decides where it can; otherwise the general model does.
-    const verdict = decide(t.ssCues.get(w.toLowerCase()), sentence, w);
+    const verdict = decideCue(t.ssCues.get(w.toLowerCase()), scopes, w);
     if (verdict === 1) return matchCase(w, c.options[1]);
     return verdict === null ? c : null;
   }
@@ -638,6 +822,56 @@
   const inPhrase = tk => free(tk) || (tk && tk.piece?.kind === 'eszett' && !tk.skip);
   const ruleSS = tk => tk.piece?.kind === 'eszett' ? tk.piece.rule : tk.s;
 
+  function collectPhraseModifiers(tokens, head, isModifier, entry, nounInfo, text) {
+    let det = null, detIdx = -1;
+    const adjs = [], adjIdx = [];
+    let k = head, adverbs = 0;
+
+    while (!isModifier && isSpace(tokens[k - 1]) && inPhrase(tokens[k - 2])) {
+      const prevTok = tokens[k - 2];
+      const s = prevTok.s;
+      const d = prevTok.piece ? null : M.parseDet(s);
+      if (d) { det = d; detIdx = k - 2; break; }
+      if (adjs.length && adverbs < 2 && isAdverb(s)) { adverbs++; k -= 2; continue; }
+      // capitalised only where it opens a sentence ("Grosse Offerte für alle")
+      const candidate = isUpper(s[0]) && atSentenceStart(text, prevTok.at) ? s.toLowerCase() : s;
+      if (!isUpper(candidate[0]) && !NON_ADJ.has(candidate) && M.splitAdj(candidate)) {
+        adjs.unshift(candidate);
+        adjIdx.unshift(k - 2);
+        adverbs = 0;
+        k -= 2;
+        continue;
+      }
+      break;
+    }
+
+    if (!det && adjs.length) {
+      const far = farDet(tokens, adjIdx[0], entry, adjs, nounInfo);
+      if (far) { det = far.det; detIdx = far.at; }
+    }
+    return { det, detIdx, adjs, adjIdx };
+  }
+
+  function phraseFirstIndex(det, detIdx, adjs, adjIdx, head) {
+    if (det) return detIdx;
+    if (adjs.length) return adjIdx[0];
+    return head;
+  }
+
+  function hasPluralNumeralBefore(tokens, startIdx, det) {
+    if (det) return null;
+    const prevWord = tokens[startIdx - 2]?.w?.toLowerCase();
+    const prevSpan = (tokens[startIdx - 2]?.s ?? '') + (tokens[startIdx - 1]?.s ?? '');
+    if (NUMERALS.has(prevWord) || /(?:^|\D)(?:[2-9]|\d{2,})\s*$/.test(prevSpan)) return 'pl';
+    return null;
+  }
+
+  function buildNounPhrasePiece(orig, options, pick, keepOriginal) {
+    if (keepOriginal) return { options: [orig, ...options], pick: 1 + pick, conf: CONF.word };
+    if (options.length === 1) return { options, pick: 0, rank: false };
+    return { options, pick, conf: CONF.form };
+  }
+
   function npPass(tokens, text, opts) {
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
@@ -653,79 +887,88 @@
       // A word German also uses is meant as German unless the text is Swiss:
       // written in German spelling (ß), or with nothing Swiss in it.
       if ((alsoGerman && !opts.swiss) || tok.cue === 0) { tok.noun = null; continue; }
+
       // "das Sasara-Tram", "die Werbe-Trams": the article agrees with the last part.
       let head = i;
       while (tokens[head - 1]?.s === '-' && inPhrase(tokens[head - 2])) head -= 2;
+
       // "der Töff-Crack", "das Tram- und Busangebot": a first part only changes its
       // word, the article belongs to the last.
       const dash = tokens[i + 1]?.w ? '' : tokens[i + 1]?.s ?? '';
       const modifier = dash === '-' ? !!tokens[i + 2]?.w : /^-\s/.test(dash);
-      let det = null, detIdx = -1, adjs = [], adjIdx = [], k = head, adverbs = 0;
-      while (!modifier && isSpace(tokens[k - 1]) && inPhrase(tokens[k - 2])) {
-        const s = tokens[k - 2].s;
-        const d = tokens[k - 2].piece ? null : M.parseDet(s);
-        if (d) { det = d; detIdx = k - 2; break; }
-        if (adjs.length && adverbs < 2 && isAdverb(s)) { adverbs++; k -= 2; continue; }
-        // capitalised only where it opens a sentence ("Grosse Offerte für alle")
-        const a = isUpper(s[0]) && atSentenceStart(text, tokens[k - 2].at) ? s.toLowerCase() : s;
-        if (!isUpper(a[0]) && !NON_ADJ.has(a) && M.splitAdj(a)) { adjs.unshift(a); adjIdx.unshift(k - 2); adverbs = 0; k -= 2; continue; }
-        break;
-      }
-      if (!det && adjs.length) {
-        const far = farDet(tokens, adjIdx[0], e, adjs, tok.noun);
-        if (far) { det = far.det; detIdx = far.at; }
-      }
-      const first = det ? detIdx : adjs.length ? adjIdx[0] : head;
+
+      let { det, detIdx, adjs, adjIdx } = collectPhraseModifiers(tokens, head, modifier, e, tok.noun, text);
+      const first = phraseFirstIndex(det, detIdx, adjs, adjIdx, head);
+
       let prep = det?.prep ?? null;
-      if (!prep && isSpace(tokens[first - 1]) && free(tokens[first - 2]) && M.PREP[tokens[first - 2].s.toLowerCase()])
+      if (!prep && isSpace(tokens[first - 1]) && free(tokens[first - 2]) && M.PREP[tokens[first - 2].s.toLowerCase()]) {
         prep = tokens[first - 2].s.toLowerCase();
+      }
+
       // Without an article or a preposition these may not be adjectives at all
       // ("wir senden Offerten"). Where they agree with the noun as adjectives,
       // the agreeing German forms come first and the model may keep them as they
       // were: "verbindliche Offerte" -> "verbindliches Angebot".
       let bare = null;
-      if (!det && !prep) { if (adjs.length) bare = { adjs, adjIdx }; adjs = []; adjIdx = []; }
-      const numAt = s => !det && (NUMERALS.has(tokens[s - 2]?.w?.toLowerCase()) ||
-        /(?:^|\D)(?:[2-9]|\d{2,})\s*$/.test((tokens[s - 2]?.s ?? '') + (tokens[s - 1]?.s ?? ''))) ? 'pl' : null;
+      if (!det && !prep) {
+        if (adjs.length) bare = { adjs, adjIdx };
+        adjs = [];
+        adjIdx = [];
+      }
+
       const np = { det, prep, noun: tok.noun.noun, prefix: tok.noun.prefix };
-      let outs = modifier ? [] : M.rewrite(e, { ...np, adjs, num: numAt(det ? detIdx : adjs.length ? adjIdx[0] : head) });
+      const startForNum = phraseFirstIndex(det, detIdx, adjs, adjIdx, head);
+      let outs = modifier ? [] : M.rewrite(e, { ...np, adjs, num: hasPluralNumeralBefore(tokens, startForNum, det) });
       if (bare && !modifier) {
-        const agreeing = M.rewrite(e, { ...np, adjs: bare.adjs, num: numAt(bare.adjIdx[0]) });
+        const agreeing = M.rewrite(e, { ...np, adjs: bare.adjs, num: hasPluralNumeralBefore(tokens, bare.adjIdx[0], det) });
         if (agreeing.some(o => o.adjs.some((a, j) => a !== bare.adjs[j]))) {
           ({ adjs, adjIdx } = bare);
           outs = [...agreeing, ...outs.map(o => ({ ...o, adjs }))];
         }
       }
-      const start = det ? detIdx : adjs.length ? adjIdx[0] : head;
-      // A preposition written apart from its article joins the phrase where it
-      // must change: "in der Offerte" becomes "im Angebot", as German contracts
-      // wherever it can; "in den Estrich" becomes "auf den Dachboden".
-      const sep = det && !det.prep && prep ? detIdx - 2 : -1;
+
       if (!outs.length) {
         const fallback = fallbackNoun(e, tok.noun, tok.w);
         if (alsoGerman) nameable(tok, tok.piece = { options: [tok.w, fallback], pick: 1, conf: CONF.word });
         else { tok.s = fallback; nameable(tok); }
         continue;
       }
-      const lead = o => {
-        const p = e.inAuf && prep === 'in' ? 'auf' : prep;
-        const joined = M.contract(p, o.det);
-        return joined && !M.contract(prep, det.form) ? joined : p + tokens[sep + 1].s + o.det;
+
+      const start = phraseFirstIndex(det, detIdx, adjs, adjIdx, head);
+      // A preposition written apart from its article joins the phrase where it
+      // must change: "in der Offerte" becomes "im Angebot", as German contracts
+      // wherever it can; "in den Estrich" becomes "auf den Dachboden".
+      const sep = det && !det.prep && prep ? detIdx - 2 : -1;
+      const formatLead = o => {
+        const targetPrep = e.inAuf && prep === 'in' ? 'auf' : prep;
+        const joined = M.contract(targetPrep, o.det);
+        if (joined && !M.contract(prep, det.form)) return joined;
+        return targetPrep + tokens[sep + 1].s + o.det;
       };
-      const needSep = sep >= 0 && outs.some(o => lead(o) !== tokens.slice(sep, detIdx + 1).map(t2 => t2.s).join('').toLowerCase());
+      const origLead = sep >= 0 ? tokens.slice(sep, detIdx + 1).map(tk => tk.s).join('').toLowerCase() : '';
+      const needSep = sep >= 0 && outs.some(o => formatLead(o) !== origLead);
       const from = needSep ? sep : start;
+
       const renderOut = o => {
         let s = '';
         for (let x = from; x <= i; x++) {
           const tk = tokens[x];
-          if (needSep && x === sep) { s += matchCase(tk.s, lead(o)); x = detIdx; }
-          else if (x === detIdx) s += matchCase(tk.s, o.det);
-          else if (adjIdx.includes(x)) s += matchCase(tk.s, fixSS(o.adjs[adjIdx.indexOf(x)]));
-          else if (x === i) s += allCaps(tk.w) ? o.noun.toUpperCase() : o.noun;
-          else s += tk.w ? ruleSS(tk) : tk.s;
+          if (needSep && x === sep) {
+            s += matchCase(tk.s, formatLead(o));
+            x = detIdx;
+          } else if (x === detIdx) {
+            s += matchCase(tk.s, o.det);
+          } else if (adjIdx.includes(x)) {
+            s += matchCase(tk.s, fixSS(o.adjs[adjIdx.indexOf(x)]));
+          } else if (x === i) {
+            s += allCaps(tk.w) ? o.noun.toUpperCase() : o.noun;
+          } else {
+            s += tk.w ? ruleSS(tk) : tk.s;
+          }
         }
         return s;
       };
+
       const options = [...new Set(outs.map(renderOut))];
       // Without an article, a Swiss noun that is the same in both numbers
       // ("Lauch und Rüebli", "Kaffee und Gipfeli") is most likely plural: German
@@ -736,10 +979,9 @@
       // German also uses, or a bare noun opening a sentence, where German puts
       // verbs ("Entscheide dich"). The model keeps it only when clearly better.
       const bareStart = !det && !adjs.length && atSentenceStart(text, tokens[head].at);
-      const orig = tokens.slice(from, i + 1).map(t2 => t2.w ?? t2.s).join('');
-      const piece = alsoGerman || bareStart
-        ? { options: [orig, ...options], pick: 1 + pick, conf: CONF.word }
-        : options.length === 1 ? { options, pick: 0, rank: false } : { options, pick, conf: CONF.form };
+      const orig = tokens.slice(from, i + 1).map(tk => tk.w ?? tk.s).join('');
+      const piece = buildNounPhrasePiece(orig, options, pick, alsoGerman || bareStart);
+
       setSpan(tokens, from, i, piece);
       nameable(tok, piece);
       followUps(tokens, i, outs[0].oldCell, outs[0].cell, piece);
@@ -751,31 +993,38 @@
   // German pronouns agree with their antecedent's gender, so this is a rule; the
   // model is no help here (it prefers the old pronoun even when nothing matches it).
   // Stop at the first other noun, which could be the real antecedent.
-  function followUps(tokens, i, oldCell, newCell, dep) {
-    if (oldCell === newCell) return;
-    // A pronoun only changes because the noun did; if the noun turns out to be
-    // part of a name and is kept, so is the pronoun.
-    const follow = (tk, forms, extra) => {
-      tk.piece = forms.length === 1 ? { options: forms, pick: 0, rank: false, dep }
-                                    : { options: forms, pick: 0, conf: CONF.form, dep, ...extra };
-    };
-    if (tokens[i + 1] && !tokens[i + 1].w && /^,\s*$/.test(tokens[i + 1].s)) {
-      let r = i + 2;
-      if (tokens[r]?.w && M.PREP[tokens[r].s.toLowerCase()] && isSpace(tokens[r + 1])) r += 2;
-      const tk = tokens[r];
-      if (free(tk)) {
-        const forms = [...new Set(M.relMap(tk.s, oldCell, newCell).map(f => matchCase(tk.s, f)))].filter(f => f !== tk.s);
-        const nounNext = isSpace(tokens[r + 1]) && tokens[r + 2]?.w && isUpper(tokens[r + 2].w[0]) && !POLITE.has(tokens[r + 2].w);
-        if (forms.length && !nounNext) follow(tk, forms);   // a noun after it means "das" was an article; several forms: model picks the case
-      }
+  function attachDependentPronoun(tk, forms, dep, extra) {
+    if (forms.length === 1) {
+      tk.piece = { options: forms, pick: 0, rank: false, dep };
+    } else {
+      tk.piece = { options: forms, pick: 0, conf: CONF.form, dep, ...extra };
     }
-    if (oldCell === 'p' || newCell === 'p') return;
-    let ends = 0, blocked = false, wordsInSentence = 0, newClause = false;
-    for (let x = i + 1; x < tokens.length; x++) {
+  }
+
+  function rewriteRelativePronoun(tokens, nounIdx, oldCell, newCell, dep) {
+    if (!tokens[nounIdx + 1] || tokens[nounIdx + 1].w || !/^,\s*$/.test(tokens[nounIdx + 1].s)) return;
+    let r = nounIdx + 2;
+    if (tokens[r]?.w && M.PREP[tokens[r].s.toLowerCase()] && isSpace(tokens[r + 1])) r += 2;
+    const tk = tokens[r];
+    if (!free(tk)) return;
+    const forms = [...new Set(M.relMap(tk.s, oldCell, newCell).map(f => matchCase(tk.s, f)))].filter(f => f !== tk.s);
+    const nounNext = isSpace(tokens[r + 1]) && tokens[r + 2]?.w && isUpper(tokens[r + 2].w[0]) && !POLITE.has(tokens[r + 2].w);
+    // a noun after it means "das" was an article; several forms: model picks the case
+    if (forms.length && !nounNext) attachDependentPronoun(tk, forms, dep);
+  }
+
+  function rewriteAnaphoricPronouns(tokens, nounIdx, oldCell, newCell, dep) {
+    let sentenceEnds = 0, blocked = false, wordsInSentence = 0, newClause = false;
+    for (let x = nounIdx + 1; x < tokens.length; x++) {
       const tk = tokens[x];
       if (!tk.w) {
         const n = (tk.s.match(/[.!?](?:\s|$)/g) || []).length; // not "1.250.000"
-        if (n) { ends += n; if (ends >= 2) break; blocked = false; wordsInSentence = 0; }
+        if (n) {
+          sentenceEnds += n;
+          if (sentenceEnds >= 2) break;
+          blocked = false;
+          wordsInSentence = 0;
+        }
         if (/[,;:()–—]/.test(tk.s)) newClause = true;
         continue;
       }
@@ -783,9 +1032,13 @@
       wordsInSentence++;
       if (CONJUNCTIONS.has(tk.w.toLowerCase())) newClause = true;
       // an ss-word ("dass", "muss") is no noun, unless capitalised mid-sentence
-      if (tk.piece?.kind === 'eszett' && !tk.skip) { if (isUpper(tk.w[0]) && !first) blocked = true; continue; }
+      if (tk.piece?.kind === 'eszett' && !tk.skip) {
+        if (isUpper(tk.w[0]) && !first) blocked = true;
+        continue;
+      }
       if (!free(tk)) { blocked = true; continue; } // another noun of ours
-      if (!first && POLITE.has(tk.w)) continue;        // "Sie" mid-sentence is the reader, not the noun
+      if (!first && POLITE.has(tk.w)) continue;    // "Sie" mid-sentence is the reader, not the noun
+
       const forms = [...new Set(M.pronMap(tk.s, oldCell, newCell).map(f => matchCase(tk.s, f)))].filter(f => f !== tk.s);
       if (!forms.length) {
         if (isUpper(tk.w[0]) && !first) blocked = true; // some other noun it may refer to
@@ -793,13 +1046,22 @@
       }
       // In the next sentence only a pronoun that opens it continues the topic.
       // "… auf dem Trottoir. Weil es so heiss war" is about the weather, not the pavement.
-      if (blocked || (ends && !first)) continue;
+      if (blocked || (sentenceEnds && !first)) continue;
       // A pronoun in the noun's own clause cannot refer to it: in "Wegen dem
       // Entscheid ärgert er sich" he is a person. It needs a new clause first.
-      if (!ends && !newClause) continue;
+      if (!sentenceEnds && !newClause) continue;
       if (tk.s.toLowerCase() === 'es' && impersonal(tokens, x)) continue;
-      follow(tk, forms, { ctx: 2 });                   // several forms: model picks the case
+      attachDependentPronoun(tk, forms, dep, { ctx: 2 }); // several forms: model picks the case
     }
+  }
+
+  function followUps(tokens, i, oldCell, newCell, dep) {
+    if (oldCell === newCell) return;
+    // A pronoun only changes because the noun did; if the noun turns out to be
+    // part of a name and is kept, so is the pronoun.
+    rewriteRelativePronoun(tokens, i, oldCell, newCell, dep);
+    if (oldCell === 'p' || newCell === 'p') return;
+    rewriteAnaphoricPronouns(tokens, i, oldCell, newCell, dep);
   }
 
   // True when the text already shows both spellings, i.e. it is comparing them.
@@ -856,38 +1118,46 @@
     return s;
   }
 
+  function rewriteZuegelnParticiple(tokens, i, tok, Z) {
+    const repl = matchCase(tok.w, Z.participle[tok.w.toLowerCase()]);
+    let a = i - 1;
+    while (a >= 0 && !(tokens[a].w && Z.aux[tokens[a].s.toLowerCase()]) && (tokens[a].w || !/[.!?]/.test(tokens[a].s))) a--;
+    const aux = a >= 0 && tokens[a].w && Z.aux[tokens[a].s.toLowerCase()];
+    if (aux && !tokens.slice(a, i).some(tk => tk.spanEnd >= i)) {
+      const swapped = spanText(tokens, a, i, { [a]: matchCase(tokens[a].s, aux), [i]: repl });
+      setSpan(tokens, a, i, { options: [spanText(tokens, a, i), swapped], pick: 0, conf: CONF.grammar });
+    } else {
+      tok.piece = { options: [tok.w, repl], pick: 0, conf: CONF.grammar };
+    }
+  }
+
+  function rewriteZuegelnFinite(tokens, i, tok, Z) {
+    const lower = tok.w.toLowerCase();
+    const form = Z.finite[lower];
+    let c = i + 1;
+    while (c < tokens.length && (tokens[c].w || !/[.,;:!?()]/.test(tokens[c].s))) c++;
+    let last = c - 1;
+    while (last > i && !tokens[last].w) last--;
+    while (tokens[last]?.skip) last++; // don't cut through a noun phrase
+
+    const prev = tokens[i - 2];
+    if (last === i && lower === 'zügeln' && isSpace(tokens[i - 1]) && prev?.w?.toLowerCase() === 'zu' && prev.piece === undefined) {
+      setSpan(tokens, i - 2, i, { options: [spanText(tokens, i - 2, i), matchCase(prev.w, 'umzuziehen')], pick: 0, conf: CONF.grammar });
+    } else if (last === i) {
+      tok.piece = { options: [...new Set([tok.w, matchCase(tok.w, 'um' + form), matchCase(tok.w, form) + ' um'])], pick: 0, conf: CONF.grammar };
+    } else {
+      const moved = spanText(tokens, i, last, { [i]: matchCase(tok.w, form) }) + ' um';
+      setSpan(tokens, i, last, { options: [spanText(tokens, i, last), moved], pick: 0, conf: CONF.grammar });
+    }
+  }
+
   function zuegelnPass(tokens) {
     const Z = D.zuegeln;
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       if (!tok.zuegeln || tok.skip) continue;
-      const lower = tok.w.toLowerCase();
-      if (Z.participle[lower]) {
-        const repl = matchCase(tok.w, Z.participle[lower]);
-        let a = i - 1;
-        while (a >= 0 && !(tokens[a].w && Z.aux[tokens[a].s.toLowerCase()]) && (tokens[a].w || !/[.!?]/.test(tokens[a].s))) a--;
-        const aux = a >= 0 && tokens[a].w && Z.aux[tokens[a].s.toLowerCase()];
-        if (aux && !tokens.slice(a, i).some(tk => tk.spanEnd >= i)) {
-          const swapped = spanText(tokens, a, i, { [a]: matchCase(tokens[a].s, aux), [i]: repl });
-          setSpan(tokens, a, i, { options: [spanText(tokens, a, i), swapped], pick: 0, conf: CONF.grammar });
-        } else tok.piece = { options: [tok.w, repl], pick: 0, conf: CONF.grammar };
-        continue;
-      }
-      const form = Z.finite[lower];
-      let c = i + 1;
-      while (c < tokens.length && (tokens[c].w || !/[.,;:!?()]/.test(tokens[c].s))) c++;
-      let last = c - 1;
-      while (last > i && !tokens[last].w) last--;
-      while (tokens[last]?.skip) last++; // don't cut through a noun phrase
-      const prev = tokens[i - 2];
-      if (last === i && lower === 'zügeln' && isSpace(tokens[i - 1]) && prev?.w?.toLowerCase() === 'zu' && prev.piece === undefined) {
-        setSpan(tokens, i - 2, i, { options: [spanText(tokens, i - 2, i), matchCase(prev.w, 'umzuziehen')], pick: 0, conf: CONF.grammar });
-      } else if (last === i) {
-        tok.piece = { options: [...new Set([tok.w, matchCase(tok.w, 'um' + form), matchCase(tok.w, form) + ' um'])], pick: 0, conf: CONF.grammar };
-      } else {
-        const moved = spanText(tokens, i, last, { [i]: matchCase(tok.w, form) }) + ' um';
-        setSpan(tokens, i, last, { options: [spanText(tokens, i, last), moved], pick: 0, conf: CONF.grammar });
-      }
+      if (Z.participle[tok.w.toLowerCase()]) rewriteZuegelnParticiple(tokens, i, tok, Z);
+      else rewriteZuegelnFinite(tokens, i, tok, Z);
     }
   }
 
@@ -1019,7 +1289,10 @@
   // Kept as written: part of a name, or a pronoun that only changed because its
   // noun did, when that noun is kept (a name, or the model preferred the original).
   const kept = p => p.named || (p.dep && pieceText(p.dep) === p.dep.orig);
-  const pieceText = p => typeof p === 'string' ? p : kept(p) ? p.orig : p.options[p.pick];
+  function pieceText(p) {
+    if (typeof p === 'string') return p;
+    return kept(p) ? p.orig : p.options[p.pick];
+  }
   const renderPieces = pieces => pieces.map(pieceText).join('');
 
   function render(tokens, fixed, source) {
@@ -1067,9 +1340,11 @@
       ? [...new Set(p.options.filter((o, i) => i !== p.pick && o !== to && o.trim()))] : [];
     if (over.length) {
       const list = over.slice(0, 3).map(o => `„${o.trim()}“`).join(', ') + (over.length > 3 ? ' …' : '');
-      const by = !llm ? "The rules' pick (model off), over "
-        : ranked ? "The model's pick, over " : "The rules' pick (the model hasn't checked it yet), over ";
-      return by + list;
+      let prefix;
+      if (!llm) prefix = "The rules' pick (model off), over ";
+      else if (ranked) prefix = "The model's pick, over ";
+      else prefix = "The rules' pick (the model hasn't checked it yet), over ";
+      return prefix + list;
     }
     if (from.replace(/ss/g, 'ß') === to || to.replace(/ß/g, 'ss') === from) return 'Swiss spelling: ss → ß';
     // Hamburg only where the flavour itself makes the difference: the words
@@ -1135,10 +1410,13 @@
   // The text beside a held word agrees with what was stored when the characters
   // next to it match as far as both go (a text node or paragraph may end sooner):
   // how many matched, or -1.
-  const sameSide = (here, was, end) => {
+  function sameSide(here, was, fromEnd) {
     const n = Math.min(here.length, was.length);
-    return (end ? here.slice(here.length - n) === was.slice(was.length - n) : here.slice(0, n) === was.slice(0, n)) ? n : -1;
-  };
+    const matches = fromEnd
+      ? here.slice(here.length - n) === was.slice(was.length - n)
+      : here.slice(0, n) === was.slice(0, n);
+    return matches ? n : -1;
+  }
   function hold(text, rejects) {
     const spans = [];
     for (const r of rejects || []) {
@@ -1303,9 +1581,19 @@
     return moved;
   }
 
+  function shouldSpellEszett(piece, ruleHasEszett, isUnseen, prob, margin) {
+    if (piece.fixed) return ruleHasEszett;
+    if (isUnseen) return piece.cue === 1;
+    if (prob == null) return ruleHasEszett;
+    if (prob > 0.5 + margin) return true;
+    if (prob < 0.5 - margin) return false;
+    return ruleHasEszett;
+  }
+
   // Rebuild each ss-word from the model's per-pair probabilities, keeping the
   // rules' spelling for any pair the model is unsure about.
   function applyEszett(eszettPieces, probs) {
+    const margin = ESZETT_MARGIN();
     let k = 0, moved = false;
     for (const p of eszettPieces) {
       const pairs = ssPairs(p.word);
@@ -1315,13 +1603,7 @@
       const unseen = p.cue != null && (root.HD_COVERAGE?.[p.form]?.[p.cue] ?? Infinity) < MIN_EVIDENCE;
       let word = '', from = 0;
       pairs.forEach((i, n) => {
-        const prob = probs[k + n];
-        const eszett = p.fixed ? ruleEszett[n]
-          : unseen ? p.cue === 1
-          : prob == null ? ruleEszett[n]
-          : prob > 0.5 + ESZETT_MARGIN() ? true
-          : prob < 0.5 - ESZETT_MARGIN() ? false
-          : ruleEszett[n];
+        const eszett = shouldSpellEszett(p, ruleEszett[n], unseen, probs[k + n], margin);
         word += p.word.slice(from, i) + (eszett ? 'ß' : 'ss');
         from = i + 2;
       });
@@ -1400,7 +1682,11 @@
   }
   const isSwiss = (text, mode = 'neutral') => swissEvidence(tables(mode), text).swiss;
 
-  const api = { convert, rejection, candidates, renderPieces, choicesOf, explain, resolve, countChoices, isMeta, germanSpelling, swissSigns, isSwiss, segment, language, matchCase };
+  const api = {
+    convert, rejection, candidates, renderPieces, choicesOf, explain, resolve, countChoices,
+    isMeta, germanSpelling, swissSigns, isSwiss, segment, language, matchCase,
+    TOKEN, splitAt, tokenDiff,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.HD_ENGINE = api;
 })(globalThis);

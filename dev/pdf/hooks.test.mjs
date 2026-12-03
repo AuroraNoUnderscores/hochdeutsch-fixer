@@ -189,5 +189,147 @@ check('a line in one run', one, ['Mit dem Fahrrad zur Arbeit.']);
   check('a run going on from the one before: the link where it would be placed', goingOn, placed);
 }
 
+// Explicit moveText (Td) after a dropped OT1 accent must NOT inherit the
+// accent's negative drift: pdfTeX advances x across "Messgr", drops "¨" at x,
+// then emits `60 0 Td` (`lineX` becomes 60, `x` is 60) to place "ossen" right
+// after "Messgr". Treating `x === last.x` as an unpositioned continuation
+// shoved "ößen" left on top of "Messgr".
+{
+  answer = {
+    edits: [
+      { i: 0, s: 4, e: 11, t: 'Messgr', lineLast: 1, room: 100 },
+      { i: 1, s: 0, e: 5, t: 'ößen', lineLast: 1, room: 100 },
+    ],
+    version: 1,
+  };
+  const items = [
+    { str: 'die Messgr¨', hasEOL: false, transform: [12, 0, 0, 12, 0, 0], width: 66, height: 12, fontName: 'f1' },
+    { str: 'ossen', hasEOL: true, transform: [12, 0, 0, 12, 60, 0], width: 30, height: 12, fontName: 'f1' },
+  ];
+  const pg = { _pageIndex: 12, view: [0, 0, 600, 800], getTextContent: async () => ({ items, styles: {} }) };
+  await prepare(pg);
+  const glyph = ch => ({ unicode: ch, fontChar: ch, width: 500, isSpace: ch === ' ', isInFont: true });
+  const r1 = [...'die Messgr'].map(glyph);
+  const r2 = [...'¨'].map(glyph);
+  const r3 = [...'ossen'].map(glyph);
+  // 44 = showText, 40 = moveText (Td)
+  const ops = { fnArray: [44, 44, 40, 44], argsArray: [[r1], [r2], [60, 0], [r3]] };
+  const hook = canvas(pg, ops);
+  const cur = {
+    font: { loadedName: 'td12', name: 'Test' }, fontSize: 12, fontMatrix: [0.001],
+    charSpacing: 0, wordSpacing: 0, textHScale: 1, fontDirection: 1,
+    x: 0, y: 0, lineX: 0, lineY: 0, textMatrix: [1, 0, 0, 1, 0, 0],
+  };
+  const adv = g => (typeof g === 'number' ? -g * 12 / 1000 : g.width * 0.012);
+  const runStep = list => {
+    const out = hook({ current: cur }, list);
+    const gl = out ? out.glyphs : list;
+    const scl = out ? out.scale : 1;
+    let lead = 0;
+    for (const g of gl) { if (typeof g !== 'number') break; lead += adv(g); }
+    const startX = cur.x + lead * scl;
+    cur.x += gl.reduce((w, g) => w + adv(g), 0) * scl;
+    return Math.round(startX * 100) / 100;
+  };
+  const x1 = runStep(r1);
+  runStep(r2);                        // dropped accent ("¨" -> [])
+  cur.x = cur.lineX += 60;            // 60 0 Td
+  const x3 = runStep(r3);
+  check('explicit Td after a dropped accent keeps "ößen" at its Td position', [x1, x3], [0, 60]);
+}
+
+// On a justified line where "Messgrössen" shrinks to "Messgrößen", the gap
+// BEFORE each subsequent word absorbs its share BEFORE shifting that word,
+// and tiny math italic corrections (like 0.5 pt between `y` and `)`) are not
+// widened as word spaces — keeping `y)` together and flush with the right edge.
+{
+  answer = { edits: [{ i: 0, s: 0, e: 11, t: 'Messgrößen', lineLast: 4, room: 0 }], version: 1 };
+  const items = [
+    { str: 'Messgrössen', hasEOL: false, transform: [12, 0, 0, 12, 0, 0], width: 66, height: 12, fontName: 'f1' },
+    { str: 'x', hasEOL: false, transform: [12, 0, 0, 12, 70, 0], width: 6, height: 12, fontName: 'f2' },
+    { str: 'und', hasEOL: false, transform: [12, 0, 0, 12, 80, 0], width: 18, height: 12, fontName: 'f1' },
+    { str: 'y', hasEOL: false, transform: [12, 0, 0, 12, 102, 0], width: 6, height: 12, fontName: 'f2' },
+    { str: ')', hasEOL: true, transform: [12, 0, 0, 12, 108.5, 0], width: 6, height: 12, fontName: 'f1' },
+  ];
+  const pg = { _pageIndex: 13, view: [0, 0, 600, 800], getTextContent: async () => ({ items, styles: {} }) };
+  await prepare(pg);
+  const hook = canvas(pg, { fnArray: [], argsArray: [] });
+  const glyph = ch => ({ unicode: ch, fontChar: ch, width: 500, isSpace: false, isInFont: true });
+  const adv = g => (typeof g === 'number' ? -g * 12 / 1000 : g.width * 0.012);
+  const xs = items.map(it => {
+    const cur = {
+      font: { loadedName: it.fontName + '_13', name: 'Test' }, fontSize: 12, fontMatrix: [0.001],
+      charSpacing: 0, wordSpacing: 0, textHScale: 1, fontDirection: 1,
+      x: it.transform[4], y: 0, lineX: it.transform[4], lineY: 0,
+    };
+    const list = [...it.str].map(glyph);
+    const out = hook({ current: cur }, list);
+    const gl = out ? out.glyphs : list;
+    let lead = 0;
+    for (const g of gl) { if (typeof g !== 'number') break; lead += adv(g); }
+    return Math.round((cur.x + lead) * 100) / 100;
+  });
+  // Shrinkage is -6 pt shared evenly across the 3 word spaces (+2 pt each):
+  // x: 70 - 4 = 66; und: 80 - 2 = 78; y: 102 - 0 = 102; ): 108.5 - 0 = 108.5 (0.5 pt italic correction preserved!).
+  check('justified shrinkage widens word spaces before each word and keeps math italic correction y) intact',
+    xs, [0, 66, 78, 102, 108.5]);
+}
+
+// Zero-width overlay glyphs like `\not` ('̸', width 0) in `\neq` ('̸' + '=')
+// must move by the exact same offset as '=' when an earlier word changes width.
+{
+  answer = { edits: [{ i: 0, s: 0, e: 7, t: 'Größen', lineLast: 2, room: 100 }], version: 1 };
+  const items = [
+    { str: 'Grössen', hasEOL: false, transform: [12, 0, 0, 12, 0, 0], width: 42, height: 12, fontName: 'f1' },
+    { str: '\u0338', hasEOL: false, transform: [12, 0, 0, 12, 48, 0], width: 0, height: 12, fontName: 'f2' },
+    { str: '= 0', hasEOL: true, transform: [12, 0, 0, 12, 48, 0], width: 18, height: 12, fontName: 'f1' },
+  ];
+  const pg = { _pageIndex: 14, view: [0, 0, 600, 800], getTextContent: async () => ({ items, styles: {} }) };
+  await prepare(pg);
+  const hook = canvas(pg, { fnArray: [], argsArray: [] });
+  const adv = g => (typeof g === 'number' ? -g * 12 / 1000 : g.width * 0.012);
+  const drawAt = (str, w, x, fn) => {
+    const cur = {
+      font: { loadedName: fn, name: 'Test' }, fontSize: 12, fontMatrix: [0.001],
+      charSpacing: 0, wordSpacing: 0, textHScale: 1, fontDirection: 1,
+      x, y: 0, lineX: x, lineY: 0,
+    };
+    const list = [...str].map(ch => ({ unicode: ch, fontChar: ch, width: w, isSpace: ch === ' ', isInFont: true }));
+    const out = hook({ current: cur }, list);
+    const gl = out ? out.glyphs : list;
+    let lead = 0;
+    for (const g of gl) { if (typeof g !== 'number') break; lead += adv(g); }
+    return Math.round((x + lead) * 100) / 100;
+  };
+  drawAt('Grössen', 500, 0, 'f1_14');
+  const slashX = drawAt('\u0338', 0, 48, 'f2_14');
+  const eqX = drawAt('= 0', 500, 48, 'f1_14');
+  check('zero-width \\not overlay stays superimposed on "=" in \\neq', slashX === eqX && slashX === 42, true);
+}
+
+// Cross-font math accents (`\hat O`: 'ˆ' in roman f1 + 'O' in math-italic f2)
+// must NOT be composed into 'Ô' in the text layer, while same-font OT1 umlauts
+// ('f¨' + 'ur' in f1) still compose into 'f' + 'ür'.
+{
+  answer = { edits: [{ i: 3, s: 3, e: 7, t: 'Fahrrad' }], version: 1 };
+  const items = [
+    { str: 'ˆ', hasEOL: false, transform: [12, 0, 0, 12, 10, 703], width: 5, height: 12, fontName: 'f1' },
+    { str: 'O,', hasEOL: false, transform: [12, 0, 0, 12, 10, 700], width: 12, height: 12, fontName: 'f2' },
+    { str: ' f¨', hasEOL: false, transform: [12, 0, 0, 12, 25, 700], width: 12, height: 12, fontName: 'f1' },
+    { str: 'ur Velo', hasEOL: true, transform: [12, 0, 0, 12, 35, 700], width: 42, height: 12, fontName: 'f1' },
+  ];
+  const pg = {
+    _pageIndex: 15,
+    view: [0, 0, 600, 800],
+    getTextContent: async () => ({ items, styles: {} }),
+    streamTextContent: () => new ReadableStream({ start(c) { c.enqueue({ items: items.map(it => ({ ...it })), styles: {} }); c.close(); } }),
+  };
+  await prepare(pg);
+  const reader = textStream(pg, { disableNormalization: true }).getReader();
+  const { value } = await reader.read();
+  check('text layer keeps cross-font math \\hat O apart while composing same-font f¨ur',
+    value.items.map(it => it.str), ['ˆ', 'O,', ' f', 'ür Fahrrad']);
+}
+
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

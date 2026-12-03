@@ -5,13 +5,16 @@
 // A sentence that runs through a link or a bold word ("die <a>Offerte</a>") is
 // converted as one text, and the result goes back into the nodes it came from.
 (() => {
-  const TOKEN = /\p{L}+|\p{N}+(?:['’.,]\p{N}+)*|\s+|[^\p{L}\p{N}\s]/gu;   // 1'250'000 is one token
-  const RESYNC = 3;     // tokens that must match again after a change
-  const REACH = 40;     // how far, in tokens, a change may reach on either side
+  const E = globalThis.HD_ENGINE || (typeof require === 'function' ? require('./engine.js') : null);
+  const TOKEN = E.TOKEN;
+  const splitAt = E.splitAt;
+  const diff = (a, b) => E.tokenDiff(a, b).map(d => [d.convStart, d.convEnd, d.from, d.to]);
   if (typeof module !== 'undefined' && module.exports) module.exports = { diff, splitAt, spread };
+
   // A PDF shown in the viewer page is converted by pdfview.js instead.
-  if (typeof document === 'undefined' || document.documentElement?.hasAttribute('data-hdfx-pdf')) return;
-  const E = globalThis.HD_ENGINE;
+  const isPdfViewer = () => document.documentElement?.hasAttribute('data-hdfx-pdf');
+  if (typeof document === 'undefined' || isPdfViewer()) return;
+
   // text node -> its run: { nodes, origs, convs (per node), orig, conv (joined), counted, pieces }
   const originals = new Map();
   let host = location.hostname;
@@ -40,50 +43,6 @@
   }
 
   // ---------- what changed, for the popup's list and the highlights ----------
-
-  // Word-level differences between a node's original and converted text, as
-  // [start, end, from, to] with offsets into the converted text. Rewrites are
-  // local (a word, an article with its noun, a particle moved to the clause end),
-  // so after a mismatch the next few matching tokens are searched for nearby.
-  function diff(a, b) {
-    const x = a.match(TOKEN) || [], y = b.match(TOKEN) || [];
-    const out = [];
-    let i = 0, j = 0, at = 0;
-    const same = (p, q) => {
-      for (let k = 0; k < RESYNC; k++) {
-        if (p + k >= x.length && q + k >= y.length) return true;
-        if (x[p + k] !== y[q + k]) return false;
-      }
-      return true;
-    };
-    while (i < x.length || j < y.length) {
-      if (i < x.length && j < y.length && x[i] === y[j]) { at += y[j].length; i++; j++; continue; }
-      let best = null;
-      for (let s = 1; s <= 2 * REACH && !best; s++)
-        for (let di = Math.max(0, s - REACH); di <= Math.min(s, REACH); di++) {
-          const dj = s - di;
-          if (i + di <= x.length && j + dj <= y.length && same(i + di, j + dj)) { best = [di, dj]; break; }
-        }
-      const [di, dj] = best || [x.length - i, y.length - j];
-      let from = x.slice(i, i + di).join(''), to = y.slice(j, j + dj).join('');
-      let start = at;
-      // A bare insertion or deletion ("… nach Bern" -> "… nach Bern um") reads
-      // better with the word before it.
-      if ((!from.trim() || !to.trim()) && (from.trim() || to.trim())) {
-        let k = 1;
-        while (i - k >= 0 && /^\s+$/.test(x[i - k])) k++;
-        if (i - k >= 0) {
-          const before = x.slice(i - k, i).join('');
-          from = before + from; to = before + to; start -= before.length;
-        }
-      }
-      const lead = to.length - to.trimStart().length;
-      if (from.trim() || to.trim())
-        out.push([start + lead, start + to.trimEnd().length, from.trim(), to.trim()]);
-      at += y.slice(j, j + dj).join('').length; i += di; j += dj;
-    }
-    return out;
-  }
 
   const changesOf = rec => {
     if (rec.diff?.conv !== rec.conv) rec.diff = { conv: rec.conv, list: diff(rec.orig, rec.conv) };
@@ -373,7 +332,7 @@
     if (!want) { hide(true); tip?.host.remove(); }
   }
 
-  const SKIP = 'script,style,noscript,textarea,input,select,code,pre,kbd,samp,[contenteditable=""],[contenteditable="true"]';
+  const SKIP = 'script,style,noscript,textarea,input,select,code,pre,kbd,samp,svg,math,.katex,mjx-container,.MathJax,[contenteditable=""],[contenteditable="true"]';
   // Quotes, definitions, titles, abbreviations and variables around a word or
   // two name it rather than use it. Italics only do where something says so:
   // quotation marks around them, a naming word beside them ("sagt man
@@ -553,121 +512,217 @@
   // its letters if it was in two); words in a changed stretch pair up in order.
   // A word only added ("zügeln … nach Bern" → "ziehen … nach Bern um") goes,
   // where it lands between two nodes, into the outer one: not into the link.
+  function isWordToken(tok) {
+    return /\S/.test(tok);
+  }
+
+  function buildCharOwners(origs) {
+    const charOwner = [];
+    origs.forEach((text, nodeIdx) => {
+      for (let k = 0; k < text.length; k++) charOwner.push(nodeIdx);
+    });
+    return charOwner;
+  }
+
+  function computeNodeDepths(nodes, styleCache) {
+    const root = runRoot(nodes[0], styleCache);
+    return nodes.map(node => {
+      let depth = 0;
+      for (let el = node.parentElement; el && el !== root; el = el.parentElement) depth++;
+      return depth;
+    });
+  }
+
+  function tokenOwners(tok, charOwner) {
+    const owners = [];
+    for (let k = tok.index; k < tok.index + tok[0].length; k++) {
+      if (owners[owners.length - 1] !== charOwner[k]) owners.push(charOwner[k]);
+    }
+    return owners;
+  }
+
+  function pickInsertionOwner(charOwner, nodeDepths, at) {
+    const before = charOwner[at - 1];
+    const after = charOwner[at];
+    if (before == null) return after;
+    if (after == null || before === after) return before;
+    return nodeDepths[before] <= nodeDepths[after] ? before : after;
+  }
+
+  function computeWordLcsTable(origTokens, convTokens, lo, n, m) {
+    const width = m + 1;
+    const lcs = new Uint32Array((n + 1) * width);
+    for (let p = n - 1; p >= 0; p--) {
+      const origTok = origTokens[lo + p][0];
+      const origIsWord = isWordToken(origTok);
+      for (let q = m - 1; q >= 0; q--) {
+        if (origIsWord && origTok === convTokens[lo + q]) {
+          lcs[p * width + q] = lcs[(p + 1) * width + q + 1] + 1;
+        } else {
+          lcs[p * width + q] = Math.max(lcs[(p + 1) * width + q], lcs[p * width + q + 1]);
+        }
+      }
+    }
+    return lcs;
+  }
+
   function spread(run, conv, styleCache) {
     const { nodes, origs, orig } = run;
     if (nodes.length === 1) return [conv];
     if (conv === orig) return origs.slice();
-    const owner = [];
-    origs.forEach((t, n) => { for (let k = 0; k < t.length; k++) owner.push(n); });
-    const depth = run.depths || (() => {
-      const root = runRoot(nodes[0], styleCache);
-      return nodes.map(n => { let d = 0; for (let e = n.parentElement; e && e !== root; e = e.parentElement) d++; return d; });
-    })();
+
+    const charOwner = buildCharOwners(origs);
+    const nodeDepths = run.depths || computeNodeDepths(nodes, styleCache);
     const out = origs.map(() => '');
-    const x = [...orig.matchAll(TOKEN)], y = conv.match(TOKEN) || [];
-    const ownersOf = t => { const os = []; for (let k = t.index; k < t.index + t[0].length; k++) if (os[os.length - 1] !== owner[k]) os.push(owner[k]); return os; };
+    const origTokens = [...orig.matchAll(TOKEN)];
+    const convTokens = conv.match(TOKEN) || [];
+    const ownersOf = tok => tokenOwners(tok, charOwner);
+
     // a word in place of another: in its node, or each node its part of it
-    const put = (t, word) => {
-      const os = ownersOf(t);
-      if (os.length === 1) { out[os[0]] += word; return; }
-      let at = 0, prev = 0;
-      os.forEach((n, k) => {
-        for (let c = t.index; c < t.index + t[0].length; c++) if (owner[c] === n) at++;
-        const cut = k === os.length - 1 ? word.length : Math.max(prev, splitAt(t[0], word, at));
-        out[n] += word.slice(prev, cut);
-        prev = cut;
+    const placeReplacement = (origTok, word) => {
+      const owners = ownersOf(origTok);
+      if (owners.length === 1) {
+        out[owners[0]] += word;
+        return;
+      }
+      let origSplit = 0, prevCut = 0;
+      owners.forEach((nodeIdx, k) => {
+        for (let c = origTok.index; c < origTok.index + origTok[0].length; c++) {
+          if (charOwner[c] === nodeIdx) origSplit++;
+        }
+        const cut = k === owners.length - 1 ? word.length : Math.max(prevCut, splitAt(origTok[0], word, origSplit));
+        out[nodeIdx] += word.slice(prevCut, cut);
+        prevCut = cut;
       });
     };
-    const isWord = t => /\S/.test(t);
-    // A changed stretch: xs of the original became ys.
-    const hunk = (xs, ys, at) => {
-      if (!ys.length) return;
-      const os = [...new Set(xs.flatMap(ownersOf))];
-      if (!xs.length) {                                  // only added: between two nodes, the outer one
-        const before = owner[at - 1], after = owner[at];
-        const n = before == null ? after : after == null || before === after || depth[before] <= depth[after] ? before : after;
-        out[n] += ys.join('');
-      } else if (os.length === 1 || !xs.some(t => isWord(t[0]))) out[os[0]] += ys.join('');
-      else if (xs.length === ys.length) xs.forEach((t, k) => put(t, ys[k]));
-      else {
-        // Words pair up from the end: a noun phrase ends in its noun, and what
-        // merges or appears is at its front ("in der <a>Offerte</a>" → "im
-        // <a>Angebot</a>", "im <a>Estrich</a>" → "auf dem <a>Dachboden</a>").
-        // Spaces stay in the node that originally held the space between those
-        // words ("<a>in der</a> <b>Offerte</b>" → "<a>im</a> <b>Angebot</b>").
-        const xw = [];
-        xs.forEach((t, idx) => { if (isWord(t[0])) xw.push({ tok: t, idx }); });
-        const nw = ys.filter(isWord).length;
-        const gapOwner = (fromIdx, toIdx, fallback) => {
-          const spaces = [];
-          for (let k = fromIdx + 1; k < toIdx; k++) if (!isWord(xs[k][0])) spaces.push(...ownersOf(xs[k]));
-          if (spaces.length) return spaces.reduce((best, n) => (depth[n] < depth[best] ? n : best), spaces[0]);
-          return fallback;
-        };
-        let w = 0, gap = '', last = null, prevIdx = -1;
-        for (const t of ys) {
-          if (!isWord(t)) { gap += t; continue; }
-          const entry = xw[Math.max(0, xw.length - nw + w)];
-          const src = entry.tok;
-          const nextOwner = ownersOf(src)[0];
-          if (gap) {
-            const target = last == null
-              ? gapOwner(-1, xw[0].idx, ownersOf(xw[0].tok)[0])
-              : prevIdx < entry.idx
-                ? gapOwner(prevIdx, entry.idx, last)
-                : last;
-            out[target] += gap;
-            gap = '';
-          }
-          if (w >= nw - xw.length) put(src, t); else out[nextOwner] += t;
-          last = ownersOf(src).at(-1);
-          prevIdx = entry.idx;
-          w++;
+
+    // Words pair up from the end: a noun phrase ends in its noun, and what
+    // merges or appears is at its front ("in der <a>Offerte</a>" → "im
+    // <a>Angebot</a>", "im <a>Estrich</a>" → "auf dem <a>Dachboden</a>").
+    // Spaces stay in the node that originally held the space between those
+    // words ("<a>in der</a> <b>Offerte</b>" → "<a>im</a> <b>Angebot</b>").
+    const spreadWordAlignedHunk = (xs, ys, allOwners) => {
+      const origWords = [];
+      xs.forEach((tok, idx) => {
+        if (isWordToken(tok[0])) origWords.push({ tok, idx });
+      });
+      const convWordCount = ys.filter(isWordToken).length;
+
+      const findSpaceOwner = (fromIdx, toIdx, fallback) => {
+        const spaceOwners = [];
+        for (let k = fromIdx + 1; k < toIdx; k++) {
+          if (!isWordToken(xs[k][0])) spaceOwners.push(...ownersOf(xs[k]));
         }
-        if (gap) out[gapOwner(prevIdx, xs.length, last ?? os[os.length - 1])] += gap;
+        if (!spaceOwners.length) return fallback;
+        return spaceOwners.reduce((best, n) => (nodeDepths[n] < nodeDepths[best] ? n : best), spaceOwners[0]);
+      };
+
+      let wordIdx = 0, pendingSpace = '', lastOwner = null, prevOrigIdx = -1;
+      for (const tok of ys) {
+        if (!isWordToken(tok)) {
+          pendingSpace += tok;
+          continue;
+        }
+        const entry = origWords[Math.max(0, origWords.length - convWordCount + wordIdx)];
+        const srcOwners = ownersOf(entry.tok);
+        if (pendingSpace) {
+          let spaceTarget;
+          if (lastOwner == null) spaceTarget = findSpaceOwner(-1, origWords[0].idx, ownersOf(origWords[0].tok)[0]);
+          else if (prevOrigIdx < entry.idx) spaceTarget = findSpaceOwner(prevOrigIdx, entry.idx, lastOwner);
+          else spaceTarget = lastOwner;
+          out[spaceTarget] += pendingSpace;
+          pendingSpace = '';
+        }
+        if (wordIdx >= convWordCount - origWords.length) placeReplacement(entry.tok, tok);
+        else out[srcOwners[0]] += tok;
+        lastOwner = srcOwners[srcOwners.length - 1];
+        prevOrigIdx = entry.idx;
+        wordIdx++;
+      }
+      if (pendingSpace) {
+        const trailingFallback = lastOwner ?? allOwners[allOwners.length - 1];
+        out[findSpaceOwner(prevOrigIdx, xs.length, trailingFallback)] += pendingSpace;
       }
     };
+
+    // A changed stretch: xs of the original became ys.
+    const emitHunk = (xs, ys, at) => {
+      if (!ys.length) return;
+      if (!xs.length) {
+        out[pickInsertionOwner(charOwner, nodeDepths, at)] += ys.join('');
+        return;
+      }
+      const allOwners = [...new Set(xs.flatMap(ownersOf))];
+      if (allOwners.length === 1 || !xs.some(tok => isWordToken(tok[0]))) {
+        out[allOwners[0]] += ys.join('');
+      } else if (xs.length === ys.length) {
+        xs.forEach((tok, k) => placeReplacement(tok, ys[k]));
+      } else {
+        spreadWordAlignedHunk(xs, ys, allOwners);
+      }
+    };
+
     // Which tokens stayed: the longest common run of tokens (not the first
     // match: "auf dem" may come twice in a sentence), after what is the same
     // at both ends.
     let lo = 0;
-    while (lo < x.length && lo < y.length && x[lo][0] === y[lo]) lo++;
-    let hx = x.length, hy = y.length;
-    while (hx > lo && hy > lo && x[hx - 1][0] === y[hy - 1]) { hx--; hy--; }
+    while (lo < origTokens.length && lo < convTokens.length && origTokens[lo][0] === convTokens[lo]) lo++;
+    let hx = origTokens.length, hy = convTokens.length;
+    while (hx > lo && hy > lo && origTokens[hx - 1][0] === convTokens[hy - 1]) { hx--; hy--; }
+
     const n = hx - lo, m = hy - lo;
     if (n * m > 4e6) return null;
-    const L = new Uint32Array((n + 1) * (m + 1));
-    for (let p = n - 1; p >= 0; p--)
-      for (let q = m - 1; q >= 0; q--)
-        L[p * (m + 1) + q] = isWord(x[lo + p][0]) && x[lo + p][0] === y[lo + q] ? L[(p + 1) * (m + 1) + q + 1] + 1 : Math.max(L[(p + 1) * (m + 1) + q], L[p * (m + 1) + q + 1]);
-    for (let k = 0; k < lo; k++) put(x[k], y[k]);
-    let p = 0, q = 0, hp = 0, hq = 0;
-    const flush = () => { hunk(x.slice(lo + hp, lo + p), y.slice(lo + hq, lo + q), lo + hp < x.length ? x[lo + hp].index : orig.length); };
+    const lcs = computeWordLcsTable(origTokens, convTokens, lo, n, m);
+    const width = m + 1;
+
+    for (let k = 0; k < lo; k++) placeReplacement(origTokens[k], convTokens[k]);
+
+    let p = 0, q = 0, hunkStartP = 0, hunkStartQ = 0;
+    const flushHunk = () => {
+      const at = lo + hunkStartP < origTokens.length ? origTokens[lo + hunkStartP].index : orig.length;
+      emitHunk(origTokens.slice(lo + hunkStartP, lo + p), convTokens.slice(lo + hunkStartQ, lo + q), at);
+    };
+
     while (p < n || q < m) {
-      if (p < n && q < m && isWord(x[lo + p][0]) && x[lo + p][0] === y[lo + q] && L[p * (m + 1) + q] === L[(p + 1) * (m + 1) + q + 1] + 1) {
-        flush();
-        put(x[lo + p], y[lo + q]);
-        p++; q++; hp = p; hq = q;
-      } else if (q < m && (p >= n || L[p * (m + 1) + q + 1] >= L[(p + 1) * (m + 1) + q])) q++;
-      else p++;
+      const anchoredWord =
+        p < n && q < m &&
+        isWordToken(origTokens[lo + p][0]) &&
+        origTokens[lo + p][0] === convTokens[lo + q] &&
+        lcs[p * width + q] === lcs[(p + 1) * width + q + 1] + 1;
+      if (anchoredWord) {
+        flushHunk();
+        placeReplacement(origTokens[lo + p], convTokens[lo + q]);
+        p++; q++;
+        hunkStartP = p; hunkStartQ = q;
+      } else if (q < m && (p >= n || lcs[p * width + q + 1] >= lcs[(p + 1) * width + q])) {
+        q++;
+      } else {
+        p++;
+      }
     }
-    flush();
-    for (let k = 0; k < x.length - hx; k++) put(x[hx + k], y[hy + k]);
+    flushHunk();
+
+    for (let k = 0; k < origTokens.length - hx; k++) placeReplacement(origTokens[hx + k], convTokens[hy + k]);
     return out.join('') === conv ? out : null;
   }
 
-  // Split a word's replacement where the original was split ("Vel" "o").
-  function splitAt(orig, repl, at) {
-    let p = 0;
-    while (p < orig.length && p < repl.length && orig[p] === repl[p]) p++;
-    let q = 0;
-    while (q < orig.length - p && q < repl.length - p && orig[orig.length - 1 - q] === repl[repl.length - 1 - q]) q++;
-    if (at <= p) return at;
-    if (at >= orig.length - q) return repl.length - (orig.length - at);
-    return p;
-  }
-
   const write = run => run.nodes.forEach((n, i) => { if (n.nodeValue !== run.convs[i]) n.nodeValue = run.convs[i]; });
+
+  // Release an old run's replacement count and restore any connected nodes not in `keepSet`.
+  function releaseRun(oldRun, keepSet = null) {
+    count -= oldRun.counted;
+    oldRun.counted = 0;
+    const released = [];
+    oldRun.nodes.forEach((n, i) => {
+      if (originals.get(n) !== oldRun) return;
+      if (!keepSet?.has(n) && n.isConnected) {
+        if (n.nodeValue === oldRun.convs[i]) n.nodeValue = oldRun.origs[i];
+        released.push(n);
+      }
+      originals.delete(n);
+    });
+    return released;
+  }
 
   function convert(nodes, batch) {
     const prev = originals.get(nodes[0]);
@@ -678,37 +733,40 @@
     // count. One that also had nodes outside this run (the page split its
     // sentence) puts those back, and they are converted again with their own run.
     const olds = [...new Set(nodes.map(n => originals.get(n)).filter(Boolean))];
-    const rest = [];
-    for (const o of olds) {
-      count -= o.counted;
-      o.counted = 0;
-      o.nodes.forEach((n, i) => {
-        if (originals.get(n) !== o) return;
-        if (!nodes.includes(n)) { if (n.nodeValue === o.convs[i]) n.nodeValue = o.origs[i]; rest.push(n); }
-        originals.delete(n);
-      });
-    }
+    const keepSet = new Set(nodes);
+    const rest = olds.flatMap(oldRun => releaseRun(oldRun, keepSet));
     if (olds.length) report();
+
     const restore = () => nodes.forEach((n, i) => { if (n.nodeValue !== origs[i]) n.nodeValue = origs[i]; });
     const info = blockInfo(nodes[0]);
     // Text already in German spelling keeps its ss and its German words.
     const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
     const choices = r.pieces.some(p => typeof p === 'object');
     const run = { nodes, origs, orig, conv: r.changes ? r.text : orig, counted: r.changes, pieces: r.pieces };
-    if (!r.changes && !choices) restore();     // nothing to change (any more): what an earlier run had changed goes back
-    else if (!(run.convs = spread(run, run.conv, batch?.styleCache))) {
-      restore();                               // the words would not go back into their nodes: each on its own
+
+    if (!r.changes && !choices) {
+      restore();     // nothing to change (any more): what an earlier run had changed goes back
+    } else if (!(run.convs = spread(run, run.conv, batch?.styleCache))) {
+      restore();     // the words would not go back into their nodes: each on its own
       if (nodes.length > 1) nodes.forEach(n => convert([n], batch));
     } else {
       // Measure viewport visibility before mutating DOM when not already measured by walk().
-      const visible = batch ? batch.visible : (choices && llm ? inView(nodes[0]) : false);
+      let visible = false;
+      if (batch) visible = batch.visible;
+      else if (choices && llm) visible = inView(nodes[0]);
+
       for (const n of nodes) originals.set(n, run);
       write(run);
       if (r.changes) { count += r.changes; report(); }
       if (choices && llm) {
         const item = { run, pieces: r.pieces, fixed: r.fixed };
-        if (batch) (visible ? batch.visibleItems : batch.laterItems).push(item);
-        else { visible ? queue.unshift(item) : queue.push(item); pump(); }
+        if (batch) {
+          (visible ? batch.visibleItems : batch.laterItems).push(item);
+        } else {
+          if (visible) queue.unshift(item);
+          else queue.push(item);
+          pump();
+        }
       }
     }
     for (const n of rest) if (!originals.has(n) && n.isConnected) fix(n);
@@ -723,17 +781,7 @@
     if (run) { convert(run); return; }
     if (old) {
       // Node became empty or ineligible: release its run and re-convert surviving siblings.
-      count -= old.counted;
-      old.counted = 0;
-      const rest = [];
-      old.nodes.forEach((n, i) => {
-        if (originals.get(n) !== old) return;
-        originals.delete(n);
-        if (n !== node && n.isConnected) {
-          if (n.nodeValue === old.convs[i]) n.nodeValue = old.origs[i];
-          rest.push(n);
-        }
-      });
+      const rest = releaseRun(old, new Set([node]));
       report();
       for (const n of rest) if (!originals.has(n) && n.isConnected) fix(n);
     }
@@ -746,17 +794,8 @@
     let dirty = false;
     for (const run of runs()) {
       if (run.nodes.every(n => n.isConnected)) continue;
-      count -= run.counted;
-      run.counted = 0;
       dirty = true;
-      run.nodes.forEach((n, i) => {
-        if (originals.get(n) !== run) return;
-        originals.delete(n);
-        if (n.isConnected) {
-          if (n.nodeValue === run.convs[i]) n.nodeValue = run.origs[i];
-          reconvert.add(n);
-        }
-      });
+      for (const n of releaseRun(run)) reconvert.add(n);
     }
     for (const [el, map] of attrs) {
       if (el.isConnected) continue;
@@ -768,15 +807,19 @@
     return reconvert;
   }
 
+  function isQueueItemLive(run, attr) {
+    if (!attr) return current(run);
+    return attr.el.isConnected &&
+      attrs.get(attr.el)?.get(attr.name) === attr.rec &&
+      attr.el.getAttribute(attr.name) === attr.rec.conv;
+  }
+
   async function pump() {
     if (pumping || !llm) return;
     pumping = true;
     while (queue.length && active && llm) {
       const { run, attr, pieces, fixed } = queue.shift();
-      const live = () => (attr
-        ? attr.el.isConnected && attrs.get(attr.el)?.get(attr.name) === attr.rec && attr.el.getAttribute(attr.name) === attr.rec.conv
-        : current(run));
-      if (!live()) continue;                   // page moved on
+      if (!isQueueItemLive(run, attr)) continue;       // page moved on
       let moved = false;
       try {
         // ranked: the model answered for this text (not loaded yet, or the
@@ -785,7 +828,7 @@
           .then(picks => { if (picks && run) run.ranked = true; return picks; }));
       } catch { /* background not available */ }
       if (!moved || !active) { report(); continue; }   // names the model kept still count for the list
-      if (!live()) continue;
+      if (!isQueueItemLive(run, attr)) continue;
       if (attr) {
         const now = fixed + E.countChoices(pieces);
         count += now - attr.rec.counted;
@@ -815,12 +858,19 @@
   // back when switched off. Not what someone typed into a field, nor alt text.
   const ATTRS = ['placeholder', 'title', 'value'];
   const ATTR_SEL = '[placeholder],[title],input[value]';
+  const ATTR_SKIP = 'script,style,noscript,template,code,pre,kbd,samp,svg,math,.katex,mjx-container,.MathJax';
   const attrs = new Map();       // element -> Map(attribute -> { orig, conv, counted })
   // (a submit button with a name sends its value with the form: that one stays.
   // A title in the head names a style sheet set: renaming it switches styles off.)
-  const shownAttr = (el, name) => (name === 'title' ? !el.closest('head')
-    : name === 'placeholder' ? /^(?:INPUT|TEXTAREA)$/.test(el.tagName)
-    : name === 'value' && el.tagName === 'INPUT' && (/^(?:button|reset)$/i.test(el.type) || (/^submit$/i.test(el.type) && !el.name)));
+  function shownAttr(el, name) {
+    if (name === 'title') return !el.closest('head');
+    if (name === 'placeholder') return /^(?:INPUT|TEXTAREA)$/.test(el.tagName);
+    if (name === 'value' && el.tagName === 'INPUT') {
+      return /^(?:button|reset)$/i.test(el.type) || (/^submit$/i.test(el.type) && !el.name);
+    }
+    return false;
+  }
+
   function dropAttr(el, name) {
     const map = attrs.get(el);
     const old = map?.get(name);
@@ -830,12 +880,13 @@
     if (!map.size) attrs.delete(el);
     report();
   }
+
   function fixAttr(el, name, attrItems) {
     if (!active || !shownAttr(el, name)) return;
     if (!el.hasAttribute(name)) { dropAttr(el, name); return; }
     const value = el.getAttribute(name), old = attrs.get(el)?.get(name);
     if (old && value === old.conv) return;             // our own write
-    if (!value.trim() || el.isContentEditable || el.closest('script,style,noscript,template,code,pre,kbd,samp,svg,math') || !inGerman(el, { parentElement: el })) {
+    if (!value.trim() || el.isContentEditable || el.closest(ATTR_SKIP) || !inGerman(el, { parentElement: el })) {
       if (old) dropAttr(el, name);
       return;
     }
@@ -907,6 +958,7 @@
   const ownNode = n => n.nodeType === Node.ELEMENT_NODE && (n.id === STYLE_ID || n.tagName === 'HOCHDEUTSCH-FIXER-TIP');
 
   function start() {
+    if (isPdfViewer()) return;
     active = true;
     pageMeta = false;
     domVersion++;
@@ -916,6 +968,7 @@
     clearTimeout(lateTimer);
     lateTimer = setTimeout(() => active && checkPage(true), 1500); // late-rendered articles
     observer = new MutationObserver(muts => {
+      if (isPdfViewer()) { stop(); return; }
       domVersion++;
       let hadRemoved = false;
       const added = [], dirtyRoots = new Set();
@@ -923,7 +976,7 @@
         if (m.type === 'characterData') {
           if (m.target.isConnected) fix(m.target);
         } else if (m.type === 'attributes') {
-          if (m.target.isConnected) fixAttr(m.target, m.attributeName);
+          if (m.attributeName !== 'data-hdfx-pdf' && m.target.isConnected) fixAttr(m.target, m.attributeName);
         } else if (m.type === 'childList') {
           let touched = false;
           for (const n of m.removedNodes) if (!ownNode(n)) { hadRemoved = true; touched = true; }
@@ -942,7 +995,13 @@
       }
       if (reconvert) for (const n of reconvert) if (!originals.has(n) && n.isConnected) fix(n);
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: [...ATTRS, 'data-hdfx-pdf'],
+    });
     report();
   }
 
@@ -966,6 +1025,10 @@
   }
 
   async function sync() {
+    if (isPdfViewer()) {
+      if (active) stop();
+      return;
+    }
     const s = await browser.storage.local.get(['enabled', 'disabledSites', 'mode', 'llm', 'highlight', 'rejects']);
     const newRejects = s.rejects || [];
     const moved = JSON.stringify(newRejects) !== JSON.stringify(rejects);
@@ -983,6 +1046,29 @@
     if (active && llm) pump();
   }
 
+  // (a selection may start or end at an element, the whole link selected: the text inside it)
+  function resolveSelectionEndpoint(container, offset, isEnd) {
+    if (!container || container.nodeType === Node.TEXT_NODE) return [container, offset];
+    const child = container.childNodes[isEnd ? offset - 1 : offset];
+    if (!child) return [container, offset];
+    if (child.nodeType === Node.TEXT_NODE) return isEnd ? [child, child.length] : [child, 0];
+    const tw = document.createTreeWalker(child, NodeFilter.SHOW_TEXT);
+    let first = tw.nextNode(), last = first;
+    if (!isEnd) return first ? [first, 0] : [container, offset];
+    for (let next; (next = tw.nextNode());) last = next;
+    return last ? [last, last.length] : [container, offset];
+  }
+
+  // The address without query or fragment: those carry tokens and session ids.
+  function cleanPageUrl() {
+    try {
+      const u = new URL(location.href);
+      return /^https?:$/.test(u.protocol) ? u.origin + u.pathname : '';
+    } catch {
+      return '';
+    }
+  }
+
   // The text selected in this frame, with the sentence around it as the site
   // wrote it, for the popup's "Report a missed word". Nothing is returned (and
   // nothing sent) from a frame with no selection, so the frame that has one answers.
@@ -992,41 +1078,31 @@
     if (!word) return undefined;
     const block = sel.anchorNode?.parentElement?.closest(BLOCK) || document.body;
     const text = visibleText(block, 1500).replace(/\s+/g, ' ');
-    const i = text.indexOf(word);
-    const context = i < 0 ? word : text.slice(Math.max(0, i - 80), i + word.length + 80).trim();
-    // The address without query or fragment: those carry tokens and session ids.
+    const idx = text.indexOf(word);
+    const context = idx < 0 ? word : text.slice(Math.max(0, idx - 80), idx + word.length + 80).trim();
     // A change the reader selected (all or part of it): what the site wrote, what
     // it became and why, with the text around the original, so it can be put back.
     const wrong = [];
     const range = sel.rangeCount ? sel.getRangeAt(0) : null;
-    // (a selection may start or end at an element, the whole link selected: the text inside it)
-    const inText = (c, o, end) => {
-      if (!c || c.nodeType === Node.TEXT_NODE) return [c, o];
-      const kid = c.childNodes[end ? o - 1 : o];
-      if (!kid) return [c, o];
-      if (kid.nodeType === Node.TEXT_NODE) return end ? [kid, kid.length] : [kid, 0];
-      const tw = document.createTreeWalker(kid, NodeFilter.SHOW_TEXT);
-      let t = tw.nextNode(), last = t;
-      if (!end) return t ? [t, 0] : [c, o];
-      while ((t = tw.nextNode())) last = t;
-      return last ? [last, last.length] : [c, o];
-    };
-    const [node, startOff] = inText(range?.startContainer, range?.startOffset, false);
-    const [endNode, endOff] = inText(range?.endContainer, range?.endOffset, true);
+    const [node, startOff] = resolveSelectionEndpoint(range?.startContainer, range?.startOffset, false);
+    const [endNode, endOff] = resolveSelectionEndpoint(range?.endContainer, range?.endOffset, true);
     const rec = node && originals.get(node);
     if (rec && shows(rec, node)) {
-      const st = starts(rec), at = st[rec.nodes.indexOf(node)], end = rec.nodes.indexOf(endNode);
-      const lo = at + startOff, hi = end >= 0 && shows(rec, endNode) ? st[end] + endOff : at + node.length;
+      const st = starts(rec);
+      const atNode = st[rec.nodes.indexOf(node)];
+      const endIdx = rec.nodes.indexOf(endNode);
+      const lo = atNode + startOff;
+      const hi = endIdx >= 0 && shows(rec, endNode) ? st[endIdx] + endOff : atNode + node.length;
       for (const [a, b, from, to] of changesOf(rec)) {
         if (!(a < Math.max(hi, lo + 1) && b > lo) || !from) continue;
-        let at = -1;                                  // the occurrence of `from` nearest to where it now stands
-        for (let i = rec.orig.indexOf(from); i >= 0; i = rec.orig.indexOf(from, i + 1)) if (at < 0 || Math.abs(i - a) < Math.abs(at - a)) at = i;
-        if (at >= 0) wrong.push({ ...E.rejection(rec.orig, at, at + from.length), to, note: why(rec, a, b, from, to) });
+        let nearest = -1; // the occurrence of `from` nearest to where it now stands
+        for (let i = rec.orig.indexOf(from); i >= 0; i = rec.orig.indexOf(from, i + 1)) {
+          if (nearest < 0 || Math.abs(i - a) < Math.abs(nearest - a)) nearest = i;
+        }
+        if (nearest >= 0) wrong.push({ ...E.rejection(rec.orig, nearest, nearest + from.length), to, note: why(rec, a, b, from, to) });
       }
     }
-    let page = '';
-    try { const u = new URL(location.href); page = /^https?:$/.test(u.protocol) ? u.origin + u.pathname : ''; } catch {}
-    return { word, context, page, lang: document.documentElement.lang || '', wrong };
+    return { word, context, page: cleanPageUrl(), lang: document.documentElement.lang || '', wrong };
   }
 
   browser.storage.onChanged.addListener(sync);
