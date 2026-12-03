@@ -2,7 +2,7 @@
 // from content scripts, one at a time. Decisions are cached; context-free ones
 // (a word's ß spelling) by word, so a page full of "Strasse" costs one call.
 import { load, score, eszett, MODEL } from './llm.js';
-import { download as pdfDownload, verify as pdfVerify, local as pdfLocal, localNative as pdfLocalNative } from './pdfnet.js';
+import { download as pdfDownload, verify as pdfVerify, local as pdfLocal, localNative as pdfLocalNative, waitForNativeIdle } from './pdfnet.js';
 
 const state = { status: 'idle', progress: 0, decided: 0, error: null, model: MODEL };
 const cache = new Map();
@@ -14,6 +14,16 @@ function note(entry) {
 }
 let chain = Promise.resolve();
 let started = null;
+
+// Per-tab generation counter so queued LLM jobs from a closed or reloaded tab
+// (especially a long PDF) are dropped immediately instead of choking the
+// background thread for newly opened tabs or local PDF helper reads.
+const tabEpoch = new Map();
+const bumpTab = id => { if (id != null) tabEpoch.set(id, (tabEpoch.get(id) || 0) + 1); };
+browser.tabs?.onRemoved?.addListener(id => { bumpTab(id); tabCounts.delete(id); });
+browser.tabs?.onUpdated?.addListener((id, info) => { if (info.status === 'loading' || info.url) bumpTab(id); });
+
+const yieldTick = () => new Promise(r => setTimeout(r, 0));
 
 function ensure() {
   started ??= (async () => {
@@ -35,19 +45,27 @@ function ensure() {
   return started;
 }
 
-async function rank(jobs) {
+async function rank(jobs, sender) {
   const { llm = true } = await browser.storage.local.get('llm');
   if (!llm) return null;
+  const tabId = sender?.tab?.id;
+  const epoch = tabId != null ? (tabEpoch.get(tabId) || 0) : null;
+  const isStale = () => tabId != null && (tabEpoch.get(tabId) || 0) !== epoch;
   // The general model downloads; if it cannot (offline, blocked), the bundled
   // eszett model still decides ss/ß and names, and the rules' defaults stand.
   let general = true;
   if (jobs.some(j => j.type !== 'eszett')) await ensure().catch(() => { general = false; });
   chain = chain.then(async () => {
+    if (isStale()) return null;
     const picks = [];
     for (const j of jobs) {
+      if (isStale()) return null;
+      await waitForNativeIdle();
+      if (isStale()) return null;
       if (j.type === 'eszett') {                        // ss/ß for a whole text, one pass
         picks.push(await eszett(j.text, j.offsets, j.spans));
         state.decided += j.offsets.length;
+        await yieldTick();
         continue;
       }
       if (!general) { picks.push(null); continue; }
@@ -69,6 +87,7 @@ async function rank(jobs) {
       if (cache.size > 20000) cache.delete(cache.keys().next().value);
       state.decided++;
       picks.push(best);
+      await yieldTick();
     }
     return picks;
   }).catch(e => { console.error('[Hochdeutsch-Fixer]', e); return null; });
@@ -111,19 +130,17 @@ function tabTotal(id) {
   };
 }
 
-browser.tabs?.onRemoved.addListener(id => tabCounts.delete(id));
-
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.type === 'count') { noteCount(sender, msg); return; }
   if (msg?.type === 'tab-count') return Promise.resolve(tabTotal(msg.tabId));
-  if (msg?.type === 'rank') return rank(msg.jobs);
+  if (msg?.type === 'rank') return rank(msg.jobs, sender);
   if (msg?.type === 'llm-status') return Promise.resolve({ ...state, log: log.slice(0, 5) });
   if (msg?.type === 'llm-load') { ensure().catch(() => {}); return Promise.resolve(true); }
   if (msg?.type === 'pdf-verify') return Promise.resolve(pdfVerify(msg.token, sender));
   if (msg?.type === 'pdf-download') return pdfVerify(msg.token, sender) ? pdfDownload(msg) : Promise.resolve();
   if (msg?.type === 'pdf-browser-info') return pdfBrowserInfo();
-  if (msg?.type === 'pdf-local') return pdfLocal(msg, sender);
-  if (msg?.type === 'pdf-local-native') return pdfLocalNative(sender);
+  if (msg?.type === 'pdf-local') { bumpTab(sender.tab?.id); return pdfLocal(msg, sender); }
+  if (msg?.type === 'pdf-local-native') { bumpTab(sender.tab?.id); return pdfLocalNative(sender); }
   if (msg?.type === 'top-host') {
     try { return Promise.resolve(new URL(sender.tab?.url || '').hostname || null); } catch { return Promise.resolve(null); }
   }

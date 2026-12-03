@@ -37,9 +37,29 @@ head -c 1024 "$path" | grep -q '%PDF-' || fail 'not a PDF'
 size=$(wc -c < "$path" | tr -d ' ')
 [ "$size" -le 536870912 ] || fail 'too large'
 
-# each piece read in full (tail seeks, head reads until it has them all: a
-# single read may return less, on network or synced folders), and the size
-# at the end, so the extension can tell that it has every byte
+# Stream in 512 KiB base64 chunks. Use python3 when available so large PDFs
+# read sequentially in one process (~200 MB/s) instead of spawning tail|head|base64
+# per chunk (which can be O(N^2) on macOS tail).
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import base64, os, struct, sys
+p = sys.argv[1]
+out = sys.stdout.buffer
+def send(b):
+    out.write(struct.pack("<I", len(b)) + b)
+    out.flush()
+with open(p, "rb") as f:
+    total = 0
+    while True:
+        chunk = f.read(524288)
+        if not chunk:
+            break
+        total += len(chunk)
+        send(b"{\"chunk\":\"" + base64.b64encode(chunk) + b"\"}")
+send(("{\"done\":true,\"size\":" + str(total) + "}").encode("ascii"))
+' "$path"
+fi
+
 CHUNK=524288
 at=0
 while [ "$at" -lt "$size" ]; do

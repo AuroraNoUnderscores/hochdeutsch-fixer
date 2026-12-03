@@ -265,33 +265,68 @@ function filePath(u) {
   } catch { return null; }
 }
 
+// Track active local-PDF reads so background.js pauses ONNX ranking until the
+// file bytes finish streaming in (preventing LLM inference from starving the
+// native messaging port on large PDFs).
+let activeNativeReads = 0;
+let nativeIdleWaiters = [];
+export function waitForNativeIdle() {
+  if (activeNativeReads === 0) return Promise.resolve();
+  return new Promise(resolve => nativeIdleWaiters.push(resolve));
+}
+
 // The helper's protocol (native/hdfx_file.sh): the path in base64, then the
 // file in base64 pieces of 512 KiB, then "done", or an error.
 function readNative(path) {
+  activeNativeReads++;
+  const finish = () => {
+    if (activeNativeReads > 0) activeNativeReads--;
+    if (activeNativeReads === 0) {
+      const waiters = nativeIdleWaiters;
+      nativeIdleWaiters = [];
+      for (const resolve of waiters) resolve();
+    }
+  };
   return new Promise((resolve, reject) => {
     const port = browser.runtime.connectNative(HELPER);
     const parts = [];
     let size = 0;
-    const timer = setTimeout(() => { port.disconnect(); reject(new Error('the helper took too long')); }, 60000);
+    let settled = false;
+    let timer = null;
+    const settle = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      finish();
+      fn(val);
+    };
+    const resetTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        port.disconnect();
+        settle(reject, new Error('the helper took too long'));
+      }, 60000);
+    };
+    resetTimer();
     port.onMessage.addListener(m => {
       if (typeof m?.chunk === 'string') {
+        resetTimer();
         const bin = atob(m.chunk), part = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) part[i] = bin.charCodeAt(i);
         parts.push(part);
         size += part.length;
         return;
       }
-      clearTimeout(timer);
       port.disconnect();
-      if (!m?.done) return reject(new Error(m?.error || 'the helper failed'));
+      if (!m?.done) return settle(reject, new Error(m?.error || 'the helper failed'));
       // every byte, or none: a PDF missing some shows only blank pages
-      if (typeof m.size === 'number' && m.size !== size) return reject(new Error(`the helper sent ${size} of ${m.size} bytes`));
+      if (typeof m.size === 'number' && m.size !== size) return settle(reject, new Error(`the helper sent ${size} of ${m.size} bytes`));
       const data = new Uint8Array(size);
       let at = 0;
       for (const part of parts) { data.set(part, at); at += part.length; }
-      resolve(data);
+      settle(resolve, data);
     });
-    port.onDisconnect.addListener(p => { clearTimeout(timer); reject(p.error || new Error('the helper stopped without answering')); });
+    port.onDisconnect.addListener(p => settle(reject, p.error || new Error('the helper stopped without answering')));
     const utf8 = new TextEncoder().encode(path);
     port.postMessage({ path: btoa(String.fromCharCode(...utf8)) });
   });

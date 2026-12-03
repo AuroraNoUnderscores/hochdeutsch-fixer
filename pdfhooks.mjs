@@ -212,6 +212,11 @@ const fontGlyphs = new Map();   // loadedName -> Map(char -> glyph)
 // (a canvas of the page's: it sees the fonts added to the page, fonts/)
 const measureCtx = (document.createElement ? document.createElement('canvas') : new OffscreenCanvas(1, 1)).getContext('2d');
 const SET_FONT = 37, SHOW_TEXT = 44;
+// Operators in pdf.js's operatorList that reposition text or restore state:
+// restore(11), transform(12), beginText(31), endText(32), moveText(40),
+// setLeadingMoveText(41), setTextMatrix(42), nextLine(43), nextLineShowText(46),
+// nextLineSetSpacingShowText(47), paintFormXObjectBegin(74), paintFormXObjectEnd(75).
+const POSITION_OPS = new Set([11, 12, 31, 32, 40, 41, 42, 43, 46, 47, 74, 75]);
 // how far a run may be squeezed to make room for a longer word, at most
 const MIN_SCALE = 0.85;
 
@@ -229,13 +234,30 @@ function learn(font, glyphs) {
 function scanOperators(state, ops) {
   if (!ops) return;
   const { fnArray, argsArray } = ops;
+  if ((state.scanned ?? 0) >= fnArray.length) return;
   let font = state.scanFont ?? null;
+  let moved = state.opMoved ?? false;
+  const repositioned = (state.repositioned ||= new WeakSet());
   for (let i = state.scanned ?? 0; i < fnArray.length; i++) {
-    if (fnArray[i] === SET_FONT) font = argsArray[i][0];
-    else if (fnArray[i] === SHOW_TEXT && font) learn(font, argsArray[i][0]);
+    const fn = fnArray[i];
+    if (fn === SET_FONT) {
+      font = argsArray[i][0];
+    } else if (fn === SHOW_TEXT) {
+      const glyphs = argsArray[i]?.[0];
+      if (font && glyphs) learn(font, glyphs);
+      if (moved && glyphs && typeof glyphs === 'object') repositioned.add(glyphs);
+      moved = false;
+    } else if (fn === 46 || fn === 47) {
+      const glyphs = argsArray[i]?.[0];
+      if (glyphs && typeof glyphs === 'object') repositioned.add(glyphs);
+      moved = false;
+    } else if (POSITION_OPS.has(fn)) {
+      moved = true;
+    }
   }
   state.scanned = fnArray.length;
   state.scanFont = font;
+  state.opMoved = moved;
 }
 
 // The installed font closest to a PDF font: its own family when the system has
@@ -269,11 +291,12 @@ const FACES = [['HDFX LM Roman', 'lmroman10-regular', 'normal', 'normal'], ['HDF
   ['HDFX LM Sans', 'lmsans10-regular', 'normal', 'normal'], ['HDFX LM Sans', 'lmsans10-bold', 'bold', 'normal'],
   ['HDFX LM Sans', 'lmsans10-oblique', 'normal', 'italic'], ['HDFX LM Mono', 'lmmono10-regular', 'normal', 'normal']];
 let facesReady = null;
+let lmLoaded = false;
 const loadFaces = () => (facesReady ||= typeof FontFace === 'undefined' || !document.fonts?.add ? Promise.resolve()
   : Promise.all(FACES.map(([family, file, weight, style]) => {
     const face = new FontFace(family, `url(${new URL(`./fonts/${file}.woff2`, import.meta.url)})`, { weight, style });
     document.fonts.add(face);
-    return face.load().catch(() => {});
+    return face.load().then(() => { lmLoaded = true; }, () => {});
   })));
 const itemFontSize = it => Math.hypot(it.transform?.[2] || 0, it.transform?.[3] || 0) || it.height || 10;
 
@@ -296,13 +319,13 @@ function styleOf(font) {
   const baseName = name.split(/[-,]/)[0];
   const own = /^[\w ]+$/.test(baseName) ? `"${baseName.replace(/(MT|PS|Std|Pro|LT)$/, '').trim()}", ` : '';
   const families = (known ? known + ', ' : own) + (font.fallbackName || 'sans-serif');
-  st = { bold, italic, families, css: size => `${italic} ${bold} ${size} ${families}` };
+  st = { bold, italic, families, isLM: families.startsWith('"HDFX LM'), css: size => `${italic} ${bold} ${size} ${families}` };
   fontStyles.set(font.loadedName, st);
   return st;
 }
 
 function hasBundledLatinModern(font) {
-  return styleOf(font).families.startsWith('"HDFX LM') && !!document.fonts?.check?.('10px "HDFX LM Roman"');
+  return lmLoaded && styleOf(font).isLM;
 }
 
 function fallbackGlyph(ch, font, spaceWidth) {
@@ -510,34 +533,9 @@ function buildGlyphsForChar(ch, font, glyphMap, spaceWidth, wScale, size) {
   return [...move((baseW - accentW) / 2), accentGlyph, ...move(-(baseW + accentW) / 2), baseGlyph];
 }
 
-// Operators in pdf.js's operatorList that reposition text or restore state:
-// restore(11), transform(12), beginText(31), endText(32), moveText(40),
-// setLeadingMoveText(41), setTextMatrix(42), nextLine(43), nextLineShowText(46),
-// nextLineSetSpacingShowText(47), paintFormXObjectBegin(74), paintFormXObjectEnd(75).
-const POSITION_OPS = new Set([11, 12, 31, 32, 40, 41, 42, 43, 46, 47, 74, 75]);
-const SHOW_OPS = new Set([44, 46, 47]);
-
 function wasTextRepositionedInOps(run, glyphs) {
-  const fnArray = run.ops?.fnArray;
-  const argsArray = run.ops?.argsArray;
-  if (!fnArray?.length || !argsArray) return false;
-  let idx = -1;
-  for (let i = run.opCursor ?? 0; i < fnArray.length; i++) {
-    if (SHOW_OPS.has(fnArray[i]) && argsArray[i]?.[0] === glyphs) {
-      idx = i;
-      break;
-    }
-  }
-  if (idx < 0) return false;
-  let repositioned = fnArray[idx] !== SHOW_TEXT;
-  if (run.lastShowOp != null) {
-    for (let k = run.lastShowOp + 1; k < idx && !repositioned; k++) {
-      if (POSITION_OPS.has(fnArray[k])) repositioned = true;
-    }
-  }
-  run.lastShowOp = idx;
-  run.opCursor = idx + 1;
-  return repositioned;
+  scanOperators(run, run.ops);
+  return !!(glyphs && typeof glyphs === 'object' && run.repositioned?.has(glyphs));
 }
 
 function isUnpositionedContinuation(x, y, cur, last, repositioned, eps) {

@@ -632,22 +632,44 @@ globalThis.HD_PDFTEXT = (() => {
     return edits;
   }
 
+  const DOC_SAMPLE_MAX = 20000;
+  let docSample = '';
+  let docStats = null;
+
+  function recordPageText(idx, text) {
+    if (pagesText.has(idx)) return;
+    pagesText.set(idx, text);
+    if (docSample.length < DOC_SAMPLE_MAX) {
+      docSample = (docSample ? docSample + ' ' : '') + text;
+      if (docSample.length > DOC_SAMPLE_MAX) docSample = docSample.slice(0, DOC_SAMPLE_MAX);
+      docStats = null;
+    }
+  }
+
+  function getDocStats(E) {
+    if (!docStats) {
+      docStats = {
+        german: E.germanSpelling(docSample, 3),
+        docGerman: E.language(docSample).lang === 'de',
+        swiss: E.isSwiss(docSample),
+      };
+    }
+    return docStats;
+  }
+
   // reply(answer): the page's edits; redraw(answer): better edits after it was drawn
   async function convertPage({ page: idx, items, view }, reply, redraw) {
     const E = await engine();
     settings ||= await loadSettings();
     const pageText = composeText(items.map(it => it.str).join(' '));
-    pagesText.set(idx, pageText);
-    const docText = [...pagesText.values()].join(' ').slice(0, 20000);
+    recordPageText(idx, pageText);
     if (E.isMeta(pageText, 'page')) return reply({ edits: [], version: 1, changes: [] });
-    const german = E.germanSpelling(docText, 3);
-    const german_ = t => E.language(t).lang === 'de';
-    const docGerman = german_(docText);
-    const swiss = E.isSwiss(docText);
+    const { german, docGerman, swiss } = getDocStats(E);
+    const isGermanText = t => E.language(t).lang === 'de';
     const jobs = [];
     for (const para of paragraphs(items)) {
       const asm = assemble(items, para);
-      if (!asm.text.trim() || !(docGerman || german_(asm.text))) continue;
+      if (!asm.text.trim() || !(docGerman || isGermanText(asm.text))) continue;
       const r = E.convert(asm.text, { mode: settings.mode, context: pageText, german: german || E.germanSpelling(asm.text), swiss, rejects: settings.rejects });
       jobs.push({ asm, r, text: r.text });
     }
@@ -752,23 +774,28 @@ globalThis.HD_PDFTEXT = (() => {
   // A page answered from a cache brings its list along, and its text: the
   // pages converted after it judge the document's spelling by all it has seen.
   function remember(idx, list, items) {
-    if (Array.isArray(items)) pagesText.set(idx, items.map(it => it.str).join(' '));
+    if (Array.isArray(items)) recordPageText(idx, items.map(it => it.str).join(' '));
     perPage.set(idx, list);
     publish();
   }
+  let publishTimer = null;
   function publish() {
-    changes.clear();
-    count = 0;
-    for (const l of perPage.values()) for (const [from, to] of l) {
-      count++;
-      const k = from + '\0' + to;
-      changes.set(k, (changes.get(k) || 0) + 1);
-    }
-    browser.runtime.sendMessage({
-      type: 'count', count, meta: false, top: window.top === window, href: location.href,
-      changes: [...changes].sort((a, b) => b[1] - a[1]).slice(0, 300).map(([k, n]) => [...k.split('\0'), n]),
-      names: [],
-    }).catch(() => {});
+    clearTimeout(publishTimer);
+    publishTimer = setTimeout(() => {
+      publishTimer = null;
+      changes.clear();
+      count = 0;
+      for (const l of perPage.values()) for (const [from, to] of l) {
+        count++;
+        const k = from + '\0' + to;
+        changes.set(k, (changes.get(k) || 0) + 1);
+      }
+      browser.runtime.sendMessage({
+        type: 'count', count, meta: false, top: window.top === window, href: location.href,
+        changes: [...changes].sort((a, b) => b[1] - a[1]).slice(0, 300).map(([k, n]) => [...k.split('\0'), n]),
+        names: [],
+      }).catch(() => {});
+    }, 250);
   }
 
   // "Highlight changes on page", for the viewer (pdfhooks.mjs), live: it tints
