@@ -314,5 +314,30 @@ for (const [input, mode, want] of [['Grüezi! Ich habe mein Velo auf dem Trottoi
   const asked = E.convert(input, { mode }).pieces.some(p => typeof p === 'object' && p.name && p.orig?.includes(word));
   if (asked !== want) { fail++; log(`FAIL name check for "${word}"\n  in:   ${input}\n  want: ${want}\n  got:  ${asked}`); }
 }
+// Issue #17: grammatical and physics-context "Masse" stays "Masse" even if the model leans "Maße",
+// while genuine "Maße" (dimensions or dative singular "in hohem Maße") stays open to become "Maße".
+for (const [input, wantText, wantFixed] of [
+  ['a) Ein Teilchen mit Masse m befinde sich in einem zweidimensionalen Raum der Länge L.',
+   'a) Ein Teilchen mit Masse m befinde sich in einem zweidimensionalen Raum der Länge L.', true],
+  ['Die Masse des Teilchens wird gemessen.', 'Die Masse des Teilchens wird gemessen.', true],
+  ['Die Masse des Autos beträgt 1500 kg.', 'Die Masse des Autos beträgt 1500 kg.', true],
+  ['Dabei ist die Masse des Autos konstant.', 'Dabei ist die Masse des Autos konstant.', true],
+  ['Ein Körper mit einer Masse von 5 kg.', 'Ein Körper mit einer Masse von 5 kg.', true],
+  ['Ein Körper mit konstanter Masse im Raum.', 'Ein Körper mit konstanter Masse im Raum.', true],
+  ['Die Masse des Autos sind 4,5 m mal 1,8 m.', 'Die Masse des Autos sind 4,5 m mal 1,8 m.', false],
+  ['Die Masse des Autos sind 450 cm mal 180 cm.', 'Die Maße des Autos sind 450 cm mal 180 cm.', false],
+  ['In hohem Masse hängt das Ergebnis davon ab.', 'In hohem Masse hängt das Ergebnis davon ab.', false],
+  ['Mit gleichem Masse wird gemessen.', 'Mit gleichem Maße wird gemessen.', false],
+  ['Zu einem gewissen Masse stimmt das.', 'Zu einem gewissen Masse stimmt das.', false],
+]) {
+  total++;
+  const r = E.convert(input, { mode: 'neutral' });
+  const piece = r.pieces.find(p => typeof p === 'object' && p.kind === 'eszett' && p.word === 'Masse');
+  const gotFixed = !!piece?.fixed;
+  if (r.text !== wantText || gotFixed !== wantFixed) {
+    fail++;
+    log(`FAIL Masse check\n  in:   ${input}\n  want: ${wantText} (fixed=${wantFixed})\n  got:  ${r.text} (fixed=${gotFixed})`);
+  }
+}
 log(`${total - fail}/${total} passed`);
 if (typeof process !== 'undefined') process.exit(fail ? 1 : 0);

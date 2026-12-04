@@ -592,7 +592,7 @@ globalThis.HD_DICT = {
     },
     'masse,massen': {
       pro: 'fenster|zimmer|raum|länge|breite|höhe|tiefe|messen|gemessen|zentimeter|millimeter|\\bmeter\\b|\\bcm\\b|\\bmm\\b|abmessung|zuschneiden|schrank|tisch|platte|koffer|gepäck|passt|passen|nahm|nehmen|schneider|möbel',
-      contra: 'menschen|menge|leute|publikum|zuschauer|besucher|fans|konzert|stadion|demonstr|strömte|strömen|drängt|kilogramm|gewicht|teig|flüssig|molekül|atom|kritische|erdmasse|muskel|stand',
+      contra: 'menschen|menge|leute|publikum|zuschauer|besucher|fans|konzert|stadion|demonstr|strömte|strömen|drängt|kilogramm|gramm|milligramm|mikrogramm|tonnen|\\bkg\\b|\\bmg\\b|\\bamu\\b|dalton|gewicht|teig|flüssig|molekül|atom|teilchen|elektron|proton|neutron|photon|ion|isotop|nukleon|kern|gravitation|schwerkraft|trägheit|träge|impuls|beschleunigung|geschwindigkeit|kinetisch|energie|kraft|dichte|stoffmenge|molare|molmasse|ruhemasse|schwerpunkt|oszillator|pendel|stoss|stoß|newton|einstein|quanten|potential|physik|chemie|mechanik|körper|kritische|erdmasse|muskel|stand',
     },
   },
 
