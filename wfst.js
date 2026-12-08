@@ -189,19 +189,32 @@
     }
 
     // Enumerate all matching dictionary words starting at str[pos..], invoking
-    // cb(endIdx, costNats) in ascending length order.
+    // cb(endIdx, costNats) in ascending length order. Transparently transduces
+    // 'ß' -> 'ss' because wordfreq's lang_data.js folds ß to ss during build.
     matchFrom(str, pos, minLen, cb) {
-      let s = 0;
       const n = str.length;
-      for (let i = pos; i < n; i++) {
-        const nx = this.next[s].get(str.charCodeAt(i));
-        if (nx === undefined) break;
-        s = nx;
-        const len = i - pos + 1;
-        if (len >= minLen && this.cost[s] < INF) {
-          cb(i + 1, this.cost[s]);
+      const step = (state, i, seenLen) => {
+        if (i >= n) return;
+        const ch = str.charCodeAt(i);
+        // Standard transition
+        const nx = this.next[state].get(ch);
+        if (nx !== undefined) {
+          const len = seenLen + 1;
+          if (len >= minLen && this.cost[nx] < INF) cb(i + 1, this.cost[nx]);
+          step(nx, i + 1, len);
         }
-      }
+        // Transducer transition: 'ß' (0xDF) -> 's' (115) -> 's' (115)
+        if (ch === 0x00DF) {
+          const s1 = this.next[state].get(115);
+          const s2 = s1 !== undefined ? this.next[s1].get(115) : undefined;
+          if (s2 !== undefined) {
+            const len = seenLen + 1;
+            if (len >= minLen && this.cost[s2] < INF) cb(i + 1, this.cost[s2]);
+            step(s2, i + 1, len);
+          }
+        }
+      };
+      step(0, pos, 0);
     }
   }
 
