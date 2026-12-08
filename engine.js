@@ -13,7 +13,10 @@
   if (!root.HD_WFST && typeof require === 'function') {
     try { require('./wfst.js'); } catch {}
   }
-  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST;
+  if (!root.HD_BAYES && typeof require === 'function') {
+    try { require('./bayes.js'); } catch {}
+  }
+  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST, B = root.HD_BAYES;
 
   const ENDINGS = ['', 'e', 'en', 'er', 'es', 'em'];
   // How much better a candidate must score (in nats) before the model may
@@ -135,7 +138,8 @@
     if (!context) return null;
     const { odds, words } = context === text ? own : L.detect(context, null, w => swissWord(t, w));
     if (words < 3) return null;
-    return Object.fromEntries(Object.entries(odds).map(([l, o]) => [l, Math.max(-PRIOR_CAP, Math.min(PRIOR_CAP, o))]));
+    return B ? B.hierarchicalPrior(odds, words, { cap: PRIOR_CAP, kappa: 4 })
+             : Object.fromEntries(Object.entries(odds).map(([l, o]) => [l, Math.max(-PRIOR_CAP, Math.min(PRIOR_CAP, o))]));
   }
 
   // Inside a German sentence, a run of two or more words that each read as
@@ -1629,16 +1633,30 @@
     } else if (t.phraseRe) {
       t.phraseRe.lastIndex = 0; for (const m of text.match(t.phraseRe) || []) signs.add(m.toLowerCase());
     }
-    let words = 0;
+    let words = 0, swissSS = 0, germanEszett = 0;
     for (const [w] of text.matchAll(/\p{L}+/gu)) {
       words++;
+      if (/ß/.test(w)) germanEszett++;
       const lower = w.toLowerCase();
       const noun = findNoun(t, w);
       if (noun) { if (!GERMAN_TOO.has(w) && !t.cues.has(lower)) signs.add(lower); continue; }
       if (lookup(t, w) !== undefined || verb(t, w, '', '') !== undefined || D.zuegeln.finite[lower] || D.zuegeln.participle[lower]) { signs.add(lower); continue; }
-      if (/ss/.test(w) && (fixSS(w) !== w || D.ssWords?.[w] || D.ssCase?.[lower])) signs.add(lower);
+      if (/ss/.test(w) && (fixSS(w) !== w || D.ssWords?.[w] || D.ssCase?.[lower])) { signs.add(lower); swissSS++; }
     }
-    swissSeen = { t, text, n: signs.size, swiss: signs.size >= SWISS_MIN || (signs.size >= 1 && words <= SHORT) };
+    const austrianLex = B ? B.countAustrianMarkers(text) : 0;
+    const posterior = B ? B.dialectPosterior({
+      swissLexemes: Math.max(0, signs.size - (signs.has('CHF') ? 1 : 0) - swissSS),
+      swissSS,
+      germanEszett,
+      chfSignals: signs.has('CHF') ? 1 : 0,
+      austrianLex,
+      words,
+    }) : null;
+    const austrianGuard = austrianLex >= 2 && (signs.size === 0 || (signs.size === 1 && signs.has('CHF')));
+    swissSeen = {
+      t, text, n: signs.size, posterior,
+      swiss: !austrianGuard && (signs.size >= SWISS_MIN || (signs.size >= 1 && words <= SHORT)),
+    };
     return swissSeen;
   }
 
@@ -1936,7 +1954,9 @@
   const api = {
     convert, rejection, candidates, renderPieces, choicesOf, explain, resolve, countChoices,
     isMeta, germanSpelling, swissSigns, isSwiss, segment, language, matchCase,
-    TOKEN, splitAt, tokenDiff, decomposeCompound: (w, opts) => W ? W.decompose(w, opts) : null,
+    TOKEN, splitAt, tokenDiff,
+    decomposeCompound: (w, opts) => W ? W.decompose(w, opts) : null,
+    dialectPosterior: (text, mode = 'neutral') => swissEvidence(tables(mode), text).posterior,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.HD_ENGINE = api;

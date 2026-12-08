@@ -42,6 +42,7 @@
         "lang.js",
         "ac.js",
         "wfst.js",
+        "bayes.js",
         "engine.js",
         "content.js"
       ],
