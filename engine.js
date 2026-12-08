@@ -7,7 +7,10 @@
   if (!root.HD_DICT && typeof require === 'function') {
     require('./dictionary.js'); require('./morph.js'); require('./coverage.js'); require('./german_too.js'); require('./lang.js');
   }
-  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG;
+  if (!root.HD_AC && typeof require === 'function') {
+    try { require('./ac.js'); } catch {}
+  }
+  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC;
 
   const ENDINGS = ['', 'e', 'en', 'er', 'es', 'em'];
   // How much better a candidate must score (in nats) before the model may
@@ -44,10 +47,13 @@
   const META_STRONG = new RegExp('(?<!\\p{L})(?:' + D.meta.strong + ')', 'giu');
   const META_SENTENCE = new RegExp('(?<!\\p{L})(?:' + D.meta.sentence + ')(?!\\p{L})', 'giu');
   const META_WEAK = new RegExp('(?<!\\p{L})(?:' + D.meta.weak + ')(?!\\p{L})', 'giu');
+  const AC_STRONG = AC?.fromPatternString(D.meta.strong, { ignoreCase: true, startBoundary: true, endBoundary: false }) || null;
+  const AC_SENTENCE = AC?.fromPatternString(D.meta.sentence, { ignoreCase: true, startBoundary: true, endBoundary: true }) || null;
+  const AC_WEAK = AC?.fromPatternString(D.meta.weak, { ignoreCase: true, startBoundary: true, endBoundary: true }) || null;
   const OPEN_QUOTE = /[«„“‚‹"'»]\s*$/;
   const CLOSE_QUOTE = /^\s*[»“”‘›"'«]/;
 
-  const distinct = (text, re) => new Set((text.match(re) || []).map(m => m.toLowerCase()));
+  const distinct = (text, re, ac) => ac ? ac.distinct(text) : new Set((text.match(re) || []).map(m => m.toLowerCase()));
 
   // distinct() of context + ' ' + text, the context's part kept between calls:
   // neighbouring paragraphs share their context. A global regex scans left to
@@ -78,8 +84,9 @@
     return out;
   }
   function isMetaJoined(context, text) {
-    const strong = distinctJoined(context, text, META_STRONG).size, clear = distinctJoined(context, text, META_SENTENCE).size;
-    const weak = distinctJoined(context, text, META_WEAK).size;
+    const strong = AC_STRONG ? AC_STRONG.distinctJoined(context, text).size : distinctJoined(context, text, META_STRONG).size;
+    const clear = AC_SENTENCE ? AC_SENTENCE.distinctJoined(context, text).size : distinctJoined(context, text, META_SENTENCE).size;
+    const weak = AC_WEAK ? AC_WEAK.distinctJoined(context, text).size : distinctJoined(context, text, META_WEAK).size;
     return strong >= 1 || clear >= 2 || (clear >= 1 && weak >= 1);
   }
 
@@ -91,9 +98,9 @@
   // ordinary .ch pages (news, shops, blogs), and "Duden" alone a law firm's page.
   function isMeta(text, level = 'block') {
     if (!text) return false;
-    const strong = distinct(text, META_STRONG).size, clear = distinct(text, META_SENTENCE).size;
+    const strong = distinct(text, META_STRONG, AC_STRONG).size, clear = distinct(text, META_SENTENCE, AC_SENTENCE).size;
     if (level === 'sentence') return strong + clear >= 1;
-    const weak = distinct(text, META_WEAK).size;
+    const weak = distinct(text, META_WEAK, AC_WEAK).size;
     if (level === 'page') return clear >= 3 || (strong >= 1 && strong + clear + weak >= 2);
     return strong >= 1 || clear >= 2 || (clear >= 1 && weak >= 1);
   }
@@ -402,7 +409,8 @@
       .sort((a, b) => b[0].length - a[0].length);
     t.phraseMap = new Map();   // the Hamburg layer comes first and wins
     for (const [k, v] of phrases) if (!t.phraseMap.has(k)) t.phraseMap.set(k, v);
-    t.phraseRe = phrases.length && new RegExp(`(?<!\\p{L})(?:${phrases.map(([k]) => escapeRe(k)).join('|')})(?!\\p{L})`, 'gu');
+    t.phraseAc = AC && t.phraseMap.size ? new AC.AhoCorasick([...t.phraseMap.entries()], { ignoreCase: false, startBoundary: true, endBoundary: true }) : null;
+    t.phraseRe = !t.phraseAc && phrases.length && new RegExp(`(?<!\\p{L})(?:${phrases.map(([k]) => escapeRe(k)).join('|')})(?!\\p{L})`, 'gu');
     for (const line of D.ambiguous) { const [k, v] = line.split('>'); t.amb.set(k, v); }
     t.cues = new Map();
     t.ssCues = new Map();
@@ -1464,7 +1472,11 @@
   function swissEvidence(t, text) {
     if (swissSeen.text === text && swissSeen.t === t) return swissSeen;
     const signs = new Set(CHF.test(text) ? ['CHF'] : []);
-    if (t.phraseRe) { t.phraseRe.lastIndex = 0; for (const m of text.match(t.phraseRe) || []) signs.add(m.toLowerCase()); }
+    if (t.phraseAc) {
+      t.phraseAc.scan(text, (s, e) => signs.add(text.slice(s, e).toLowerCase()));
+    } else if (t.phraseRe) {
+      t.phraseRe.lastIndex = 0; for (const m of text.match(t.phraseRe) || []) signs.add(m.toLowerCase());
+    }
     let words = 0;
     for (const [w] of text.matchAll(/\p{L}+/gu)) {
       words++;
@@ -1546,7 +1558,13 @@
       return { ...r, text: held.back(r.text) };
     }
     let changes = 0;
-    if (t.phraseRe) text = text.replace(t.phraseRe, m => { changes++; return t.phraseMap.get(m); });
+    if (t.phraseAc) {
+      const pr = t.phraseAc.replace(text);
+      text = pr.text;
+      changes += pr.count;
+    } else if (t.phraseRe) {
+      text = text.replace(t.phraseRe, m => { changes++; return t.phraseMap.get(m); });
+    }
     text = text.replace(THOUSANDS, (m, int, dec) => {
       changes++;
       return int.replace(/['’]/g, '.') + (dec ? ',' + dec.slice(1) : '');

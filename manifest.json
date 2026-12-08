@@ -39,6 +39,7 @@
         "german_too.js",
         "lang_data.js",
         "lang.js",
+        "ac.js",
         "engine.js",
         "content.js"
       ],
