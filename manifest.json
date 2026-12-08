@@ -43,6 +43,7 @@
         "ac.js",
         "wfst.js",
         "bayes.js",
+        "conformal.js",
         "engine.js",
         "content.js"
       ],
