@@ -204,12 +204,12 @@ def main() -> None:
             f"Laplace={h_lap:.4f} bpc (PPL={ppl_lap:.2f}) -> PYP={h_pyp:.4f} bpc (PPL={ppl_pyp:.2f})"
         )
 
-        # Export top 3-grams and 4-grams for each language (ordered by weighted support)
-        for order, limit in ((3, 3200), (4, 3400)):
+        # Export calibrated 3-gram and 4-gram Pitman-Yor tables for each language
+        for order, limit in ((3, 5500), (4, 8500)):
             entries = []
             for ctx, ch_map in lm.counts[order].items():
                 for ch, cnt in ch_map.items():
-                    if cnt >= (2.0 if order == 3 else 3.0):
+                    if cnt >= (1.0 if order == 3 else 1.5):
                         entries.append((cnt, ctx, ch))
             entries.sort(reverse=True)
             for cnt, ctx, ch in entries[:limit]:
