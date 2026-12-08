@@ -214,8 +214,6 @@
   // ---------- shared text diff & word-splitting utilities ----------
 
   const TOKEN = /\p{L}+|\p{N}+(?:['’.,]\p{N}+)*|\s+|[^\p{L}\p{N}\s]/gu;   // 1'250'000 is one token
-  const DIFF_RESYNC = 3;     // tokens that must match again after a change
-  const DIFF_REACH = 40;     // how far, in tokens, a change may reach on either side
 
   // Split a word's replacement where the original was split ("Vel" "o").
   function splitAt(orig, repl, at) {
@@ -234,47 +232,199 @@
     return prefix;
   }
 
-  // Word-level differences between original text `a` and converted text `b`.
-  // Rewrites are local (a word, an article with its noun, a particle moved to
-  // the clause end), so after a mismatch the next few matching tokens are
-  // searched for nearby.
+  // Patience unique-token LIS anchoring: finds non-whitespace tokens unique in
+  // both slices and computes their Longest Increasing Subsequence in O(m log m)
+  // via binary search, splitting large paragraphs into small aligned subproblems.
+  function patienceAnchors(A, a0, a1, B, b0, b1) {
+    const countA = new Map();
+    const posA = new Map();
+    for (let i = a0; i < a1; i++) {
+      const s = A[i][0];
+      if (/^\s+$/.test(s)) continue;
+      countA.set(s, (countA.get(s) || 0) + 1);
+      posA.set(s, i);
+    }
+    const countB = new Map();
+    const posB = new Map();
+    for (let j = b0; j < b1; j++) {
+      const s = B[j][0];
+      if (/^\s+$/.test(s)) continue;
+      countB.set(s, (countB.get(s) || 0) + 1);
+      posB.set(s, j);
+    }
+    const pairs = [];
+    for (let i = a0; i < a1; i++) {
+      const s = A[i][0];
+      if (countA.get(s) === 1 && countB.get(s) === 1) {
+        pairs.push([i, posB.get(s)]);
+      }
+    }
+    if (!pairs.length) return [];
+    // Longest Increasing Subsequence over b-indices (O(k log k))
+    const tails = [];
+    const prev = new Int32Array(pairs.length).fill(-1);
+    for (let p = 0; p < pairs.length; p++) {
+      const bj = pairs[p][1];
+      let lo = 0, hi = tails.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (pairs[tails[mid]][1] < bj) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0) prev[p] = tails[lo - 1];
+      tails[lo] = p;
+    }
+    const lis = [];
+    for (let cur = tails[tails.length - 1]; cur >= 0; cur = prev[cur]) lis.push(pairs[cur]);
+    lis.reverse();
+    return lis;
+  }
+
+  // Myers O(ND) shortest edit script over token slices A[a0..a1) vs B[b0..b1).
+  // Returns aligned equal pairs [i, j] forming a guaranteed minimal edit script.
+  function myersMatches(A, a0, a1, B, b0, b1) {
+    // Trim common prefix and suffix first in O(min(N, M))
+    let p0 = a0, q0 = b0, p1 = a1, q1 = b1;
+    const pre = [];
+    while (p0 < p1 && q0 < q1 && A[p0][0] === B[q0][0]) { pre.push([p0++, q0++]); }
+    const suf = [];
+    while (p1 > p0 && q1 > q0 && A[p1 - 1][0] === B[q1 - 1][0]) { suf.push([--p1, --q1]); }
+    suf.reverse();
+
+    const N = p1 - p0;
+    const M = q1 - q0;
+    if (N === 0 || M === 0) return [...pre, ...suf];
+
+    const maxD = N + M;
+    const offset = maxD;
+    const v = new Int32Array(2 * maxD + 1);
+    const trace = [];
+    let foundD = -1;
+
+    for (let d = 0; d <= maxD; d++) {
+      trace.push(v.slice());
+      for (let k = -d; k <= d; k += 2) {
+        let x;
+        if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+          x = v[offset + k + 1];
+        } else {
+          x = v[offset + k - 1] + 1;
+        }
+        let y = x - k;
+        while (x < N && y < M && A[p0 + x][0] === B[q0 + y][0]) { x++; y++; }
+        v[offset + k] = x;
+        if (x >= N && y >= M) { foundD = d; break; }
+      }
+      if (foundD >= 0) break;
+    }
+
+    const mid = [];
+    let x = N, y = M;
+    for (let d = foundD; d > 0; d--) {
+      const prevV = trace[d];
+      const k = x - y;
+      const prevK = (k === -d || (k !== d && prevV[offset + k - 1] < prevV[offset + k + 1])) ? k + 1 : k - 1;
+      const prevX = prevV[offset + prevK];
+      const prevY = prevX - prevK;
+      while (x > prevX && y > prevY) {
+        mid.push([p0 + x - 1, q0 + y - 1]);
+        x--;
+        y--;
+      }
+      x = prevX;
+      y = prevY;
+    }
+    while (x > 0 && y > 0) {
+      mid.push([p0 + x - 1, q0 + y - 1]);
+      x--;
+      y--;
+    }
+    mid.reverse();
+    return [...pre, ...mid, ...suf];
+  }
+
+  function computeAlignedPairs(A, B) {
+    const N = A.length, M = B.length;
+    const pairs = [];
+    const solve = (a0, a1, b0, b1, allowPatience) => {
+      while (a0 < a1 && b0 < b1 && A[a0][0] === B[b0][0]) { pairs.push([a0++, b0++]); }
+      const tail = [];
+      while (a1 > a0 && b1 > b0 && A[a1 - 1][0] === B[b1 - 1][0]) { tail.push([--a1, --b1]); }
+      tail.reverse();
+      if (a0 < a1 && b0 < b1) {
+        if (allowPatience && (a1 - a0) + (b1 - b0) > 64) {
+          const anchors = patienceAnchors(A, a0, a1, B, b0, b1);
+          if (anchors.length) {
+            let ca = a0, cb = b0;
+            for (const [ai, bj] of anchors) {
+              solve(ca, ai, cb, bj, true);
+              pairs.push([ai, bj]);
+              ca = ai + 1;
+              cb = bj + 1;
+            }
+            solve(ca, a1, cb, b1, true);
+          } else {
+            for (const p of myersMatches(A, a0, a1, B, b0, b1)) pairs.push(p);
+          }
+        } else {
+          for (const p of myersMatches(A, a0, a1, B, b0, b1)) pairs.push(p);
+        }
+      }
+      for (const p of tail) pairs.push(p);
+    };
+    solve(0, N, 0, M, true);
+    return pairs;
+  }
+
+  // Word-level differences between original text `a` and converted text `b`,
+  // computed via Patience-anchored Myers O(ND) shortest edit script so even
+  // long, heavily rewritten paragraphs stay minimal, exact, and linear-ish.
   function tokenDiff(a, b) {
+    if (a === b) return [];
     const origTokens = [...a.matchAll(TOKEN)];
     const convTokens = [...b.matchAll(TOKEN)];
-    const out = [];
+    const aligned = computeAlignedPairs(origTokens, convTokens);
+    aligned.push([origTokens.length, convTokens.length]);
+
+    // Merge tiny whitespace-only islands separating adjacent changed words
+    // ("in der Offerte" -> "im Angebot" stays one coherent hunk rather than
+    // splitting on an interior space that happened to match).
+    const rawHunks = [];
     let i = 0, j = 0;
-
-    const tokensMatchFrom = (p, q) => {
-      for (let k = 0; k < DIFF_RESYNC; k++) {
-        if (p + k >= origTokens.length && q + k >= convTokens.length) return true;
-        if (origTokens[p + k]?.[0] !== convTokens[q + k]?.[0]) return false;
-      }
-      return true;
-    };
-
-    while (i < origTokens.length || j < convTokens.length) {
-      if (i < origTokens.length && j < convTokens.length && origTokens[i][0] === convTokens[j][0]) {
-        i++;
-        j++;
-        continue;
-      }
-      let best = null;
-      for (let dist = 1; dist <= 2 * DIFF_REACH && !best; dist++) {
-        const minDi = Math.max(0, dist - DIFF_REACH);
-        const maxDi = Math.min(dist, DIFF_REACH);
-        for (let di = minDi; di <= maxDi; di++) {
-          const dj = dist - di;
-          if (i + di <= origTokens.length && j + dj <= convTokens.length && tokensMatchFrom(i + di, j + dj)) {
-            best = [di, dj];
-            break;
+    for (const [ai, bj] of aligned) {
+      if (ai > i || bj > j) rawHunks.push([i, ai, j, bj]);
+      i = ai + 1;
+      j = bj + 1;
+    }
+    const hunks = [];
+    for (const h of rawHunks) {
+      const prev = hunks[hunks.length - 1];
+      if (prev) {
+        const gapA = h[0] - prev[1];
+        const gapB = h[2] - prev[3];
+        // Adjacent changed words separated only by whitespace ("Die Offerte" -> "Das Angebot",
+        // "in der Offerte" -> "im Angebot") form one coherent phrase hunk.
+        if (gapA === gapB && gapA > 0 && gapA <= 2) {
+          let onlySpace = true;
+          for (let g = prev[1]; g < h[0]; g++) {
+            if (!/^\s+$/.test(origTokens[g][0])) { onlySpace = false; break; }
+          }
+          if (onlySpace) {
+            prev[1] = h[1];
+            prev[3] = h[3];
+            continue;
           }
         }
       }
-      const [di, dj] = best || [origTokens.length - i, convTokens.length - j];
-      const rawFrom = origTokens.slice(i, i + di).map(m => m[0]).join('');
-      const rawTo = convTokens.slice(j, j + dj).map(m => m[0]).join('');
+      hunks.push(h);
+    }
 
-      let i0 = i, j0 = j;
+    const out = [];
+    for (const [hi0, hi1, hj0, hj1] of hunks) {
+      let i0 = hi0, i1 = hi1, j0 = hj0, j1 = hj1;
+      const rawFrom = origTokens.slice(i0, i1).map(m => m[0]).join('');
+      const rawTo = convTokens.slice(j0, j1).map(m => m[0]).join('');
+
       // A bare insertion or deletion ("… nach Bern" -> "… nach Bern um") reads
       // better with the word before it.
       if ((!rawFrom.trim() || !rawTo.trim()) && (rawFrom.trim() || rawTo.trim()) && i0 > 0 && j0 > 0) {
@@ -286,19 +436,18 @@
         }
       }
 
-      while (i0 < i + di && j0 < j + dj && /^\s+$/.test(origTokens[i0][0]) && /^\s+$/.test(convTokens[j0][0])) {
+      while (i0 < i1 && j0 < j1 && /^\s+$/.test(origTokens[i0][0]) && /^\s+$/.test(convTokens[j0][0])) {
         i0++;
         j0++;
       }
-      let i1 = i + di, j1 = j + dj;
       while (i1 > i0 && j1 > j0 && /^\s+$/.test(origTokens[i1 - 1][0]) && /^\s+$/.test(convTokens[j1 - 1][0])) {
         i1--;
         j1--;
       }
 
-      const origStart = i1 > i0 ? origTokens[i0].index : (origTokens[i]?.index ?? a.length);
+      const origStart = i1 > i0 ? origTokens[i0].index : (origTokens[hi0]?.index ?? a.length);
       const origEnd = i1 > i0 ? origTokens[i1 - 1].index + origTokens[i1 - 1][0].length : origStart;
-      const convSliceStart = j1 > j0 ? convTokens[j0].index : (convTokens[j]?.index ?? b.length);
+      const convSliceStart = j1 > j0 ? convTokens[j0].index : (convTokens[hj0]?.index ?? b.length);
       const sliceFrom = a.slice(origStart, origEnd);
       const sliceTo = convTokens.slice(j0, j1).map(m => m[0]).join('');
       const lead = sliceTo.length - sliceTo.trimStart().length;
@@ -314,8 +463,6 @@
           rawTo: sliceTo,
         });
       }
-      i += di;
-      j += dj;
     }
     return out;
   }
