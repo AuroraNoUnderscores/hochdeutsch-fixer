@@ -16,7 +16,10 @@
   if (!root.HD_BAYES && typeof require === 'function') {
     try { require('./bayes.js'); } catch {}
   }
-  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST, B = root.HD_BAYES;
+  if (!root.HD_DISCOURSE && typeof require === 'function') {
+    try { require('./discourse.js'); } catch {}
+  }
+  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST, B = root.HD_BAYES, DS = root.HD_DISCOURSE;
 
   const ENDINGS = ['', 'e', 'en', 'er', 'es', 'em'];
   // How much better a candidate must score (in nats) before the model may
@@ -762,6 +765,11 @@
   function decideCue(cue, scopes, word) {
     if (!cue) return null;
     for (const hay of scopes) {
+      if (DS) {
+        const res = DS.kernelCueScore(hay, cue.pro, cue.contra, word);
+        if (res.verdict !== null) return res.verdict;
+        continue;
+      }
       const pro = cue.pro?.test(hay);
       const contra = cue.contra?.test(hay);
       if (pro && contra) return nearCueDistance(hay, cue.pro, word) <= nearCueDistance(hay, cue.contra, word) ? 1 : 0;
@@ -1299,12 +1307,69 @@
     }
   }
 
+  // When a subject/topic noun changes grammatical gender between {m, n} and f
+  // ("Der Entscheid und seine Folgen" -> "Die Entscheidung und ihre Folgen"),
+  // update possessive determiners referring back to it, provided no competing
+  // subject or noun intervenes and never touching polite mid-sentence "Ihr*".
+  const CLAUSE_SUBJ = new Set(['ich', 'du', 'er', 'sie', 'es', 'wir', 'ihr', 'man']);
+  function isClauseTopicNoun(tokens, nounIdx) {
+    let cur = nounIdx - 1;
+    // Walk back past our own NP span
+    while (cur >= 0 && tokens[cur].skip) cur--;
+    if (cur >= 0 && tokens[cur].spanEnd >= nounIdx) cur--;
+    for (let x = cur; x >= 0; x--) {
+      const tk = tokens[x];
+      if (!tk.w) {
+        if (/[.!?;\n]/.test(tk.s)) return true;
+        continue;
+      }
+      const low = tk.w.toLowerCase();
+      if (CLAUSE_SUBJ.has(low)) return false;
+      // Another noun before us in the same clause means we may not be the possessor
+      if (isUpper(tk.w[0]) && x > 0 && !/^[.!?;\n\s]*$/.test(tokens[x - 1].s || '')) return false;
+    }
+    return true;
+  }
+
+  function nextNounFollows(tokens, idx) {
+    let k = idx + 1;
+    for (let steps = 0; steps < 3 && k < tokens.length; steps++) {
+      if (!isSpace(tokens[k])) return false;
+      const w = tokens[k + 1];
+      if (!w?.w) return false;
+      if (isUpper(w.w[0])) return true;
+      if (!M.splitAdj(w.w)) return false;
+      k += 2;
+    }
+    return false;
+  }
+
+  function rewritePossessiveDeterminers(tokens, nounIdx, oldCell, newCell, dep) {
+    if (!DS || !isClauseTopicNoun(tokens, nounIdx)) return;
+    for (let x = nounIdx + 1; x < tokens.length; x++) {
+      const tk = tokens[x];
+      if (!tk.w) {
+        if (/[.!?;\n]/.test(tk.s)) break;
+        continue;
+      }
+      if (!free(tk)) break;
+      if (POLITE.has(tk.w)) continue;
+      const forms = DS.possessiveMap(tk.s, oldCell, newCell).map(f => matchCase(tk.s, f)).filter(f => f !== tk.s);
+      if (forms.length && nextNounFollows(tokens, x)) {
+        attachDependentPronoun(tk, forms, dep);
+        break;
+      }
+      if (isUpper(tk.w[0])) break; // an intervening noun blocks possessive ownership
+    }
+  }
+
   function followUps(tokens, i, oldCell, newCell, dep) {
     if (oldCell === newCell) return;
     // A pronoun only changes because the noun did; if the noun turns out to be
     // part of a name and is kept, so is the pronoun.
     rewriteRelativePronoun(tokens, i, oldCell, newCell, dep);
     if (oldCell === 'p' || newCell === 'p') return;
+    rewritePossessiveDeterminers(tokens, i, oldCell, newCell, dep);
     rewriteAnaphoricPronouns(tokens, i, oldCell, newCell, dep);
   }
 

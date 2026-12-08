@@ -44,6 +44,7 @@
         "wfst.js",
         "bayes.js",
         "conformal.js",
+        "discourse.js",
         "engine.js",
         "content.js"
       ],
