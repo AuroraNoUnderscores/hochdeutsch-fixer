@@ -13,6 +13,8 @@ test('Masse vs Maße settles physics/singular-feminine and keeps neuter dative i
   const pIdiom = rIdiom.pieces.find(p => typeof p === 'object' && p.word === 'Masse');
   assert.equal(!!pIdiom?.fixed, false, 'neuter dative "in hohem Masse" must stay open for neural Maße');
   assert.equal(E.convert('Sie ist über die Massen erfolgreich.', { mode: 'neutral' }).text, 'Sie ist über die Maßen erfolgreich.');
+  assert.equal(E.convert('Die Kontrolle über die Massen ist schwierig.', { mode: 'neutral' }).text, 'Die Kontrolle über die Massen ist schwierig.');
+  assert.equal(E.convert('Er herrscht über die Massen.', { mode: 'neutral' }).text, 'Er herrscht über die Massen.');
 });
 
 test('Busse vs Buße settles unambiguous feminine singular determiners without model', () => {

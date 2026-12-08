@@ -23,7 +23,7 @@ let rankSeq = 0;
 const tabEpoch = new Map();
 const bumpTab = id => { if (id != null) tabEpoch.set(id, (tabEpoch.get(id) || 0) + 1); };
 browser.tabs?.onRemoved?.addListener(id => { bumpTab(id); tabCounts.delete(id); });
-browser.tabs?.onUpdated?.addListener((id, info) => { if (info.status === 'loading' || info.url) bumpTab(id); });
+browser.tabs?.onUpdated?.addListener((id, info) => { if (info.status === 'loading') bumpTab(id); });
 
 const yieldTick = () => new Promise(r => setTimeout(r, 0));
 

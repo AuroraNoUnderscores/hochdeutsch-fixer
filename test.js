@@ -72,6 +72,11 @@ const cases = [
   ['Hoi zäme! Wir treffen uns im Vornherein.', 'Moin zusammen! Wir treffen uns von vornherein.', 'hamburg'],
   ['Der Schweinsbraten und die Gschwellti schmecken gut.', 'Der Schweinebraten und die Pellkartoffeln schmecken gut.'],
   ['Die Mietzinserhöhung kam in nützlicher Frist.', 'Die Mieterhöhung kam rechtzeitig.'],
+  // guards: standard-German compounds, participles, sacks, and Austrian prose stay intact
+  ['Der Schweinswal und die Schweinsohren im Schweinsleder.', 'Der Schweinswal und die Schweinsohren im Schweinsleder.'],
+  ['Die aneinander stossenden Platten erzeugen Reibung.', 'Die aneinander stoßenden Platten erzeugen Reibung.'],
+  ['Zement wird im 25-kg-Papiersack geliefert.', 'Zement wird im 25-kg-Papiersack geliefert.'],
+  ['Im Jänner gibt es Erdäpfel, Marillen, Paradeiser und Schlagobers.', 'Im Jänner gibt es Erdäpfel, Marillen, Paradeiser und Schlagobers.'],
 
   // ß
   ['Das macht Spass!', 'Das macht Spaß!'],

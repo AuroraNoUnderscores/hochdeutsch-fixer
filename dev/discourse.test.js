@@ -1,35 +1,10 @@
-// Unit tests for HPSG bitwise feature unification, possessive anaphora transfer,
-// and exponential-kernel multi-cue discourse disambiguation (discourse.js).
+// Unit tests for possessive anaphora transfer and exponential-kernel cue scoring (discourse.js).
 const assert = require('node:assert/strict');
 const DS = require('../discourse.js');
 const E = require('../engine.js');
 
 let passed = 0;
 function test(name, fn) { fn(); passed++; console.log('ok    ' + name); }
-
-test('Boolean agreement lattice satisfies idempotence, commutativity, associativity, absorption', () => {
-  const a = DS.DEF_MASKS.der;
-  const b = DS.CELL_MASK.f;
-  const c = DS.CASE_MASK[2]; // dative
-  assert.equal(DS.unify(a, a), a);
-  assert.equal(DS.unify(a, b), DS.unify(b, a));
-  assert.equal(DS.unify(DS.unify(a, b), c), DS.unify(a, DS.unify(b, c)));
-  assert.equal(DS.unify(DS.unify(a, b), c), DS.bit('f', 2));
-  assert.ok(DS.subsumes(a, DS.bit('f', 2)));
-  assert.ok(!DS.consistent(DS.unify(DS.DEF_MASKS.das, DS.CELL_MASK.f)));
-});
-
-test('unifyNP resolves "wegen des wichtigen Entscheids" to exact masculine genitive singular', () => {
-  const m = DS.unifyNP({
-    prepCases: [3, 2],
-    detMask: DS.DEF_MASKS.des,
-    detKind: 'def',
-    adjEndings: ['en'],
-    nounMask: DS.bit('m', 3),
-  });
-  const cells = DS.decodeMask(m);
-  assert.deepEqual(cells, [{ cell: 'm', c: 3, caseName: 'gen' }]);
-});
 
 test('possessiveMap transfers sein-* <-> ihr-* preserving inflectional ending', () => {
   assert.deepEqual(DS.possessiveMap('seine', 'm', 'f'), ['ihre']);
@@ -62,6 +37,11 @@ test('engine integrates possessive determiner transfer across gender-shifted nou
     E.convert('Der Entscheid traf den Minister und seine Familie.', { mode: 'neutral' }).text,
     'Die Entscheidung traf den Minister und seine Familie.',
   );
+  // Comma / clause boundary blocks possessive transfer into a separate clause
+  assert.equal(
+    E.convert('Der Entscheid war falsch, sein Chef war wütend.', { mode: 'neutral' }).text,
+    'Die Entscheidung war falsch, sein Chef war wütend.',
+  );
 });
 
 test('exponential kernel cue scorer handles both proximity and multi-cue dominance', () => {
@@ -76,4 +56,4 @@ test('exponential kernel cue scorer handles both proximity and multi-cue dominan
   assert.equal(r2.verdict, 1);
 });
 
-console.log(`\n${passed} Discourse & Unification tests passed`);
+console.log(`\n${passed} Discourse tests passed`);

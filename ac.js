@@ -312,30 +312,23 @@
     }
 
     // Resumable distinct(context + ' ' + text): caches matches on `context`
-    // that end strictly before context.length - (maxLen + 2) so neighbouring
-    // paragraphs sharing a page/block context never rescan the prefix.
+    // so neighbouring paragraphs sharing a block context only scan the tail
+    // window around the join boundary plus `text`.
     distinctJoined(context, text) {
       if (!context) return this.distinct(text);
       let cached = this._ctxCache;
       if (!cached || cached.context !== context) {
-        const matches = [];
+        const matches = new Set();
         this.scan(context, (start, end) => {
-          matches.push([start, end, context.slice(start, end).toLowerCase()]);
+          matches.add(context.slice(start, end).toLowerCase());
         });
         cached = { context, matches };
         this._ctxCache = cached;
       }
-      const margin = this.maxLen + 4;
-      let from = Math.max(0, context.length - margin);
-      for (let i = 0; i < cached.matches.length; i++) {
-        const m = cached.matches[i];
-        if (m[0] < from && m[1] > from) from = m[1];
-      }
-      const out = new Set();
-      for (let i = 0; i < cached.matches.length; i++) {
-        const m = cached.matches[i];
-        if (m[1] <= from) out.add(m[2]);
-      }
+      // Because ' ' is never a Unicode letter, every match inside `context`
+      // remains boundary-valid in `context + ' ' + text`.
+      const out = new Set(cached.matches);
+      const from = Math.max(0, context.length - this.maxLen);
       const joined = context + ' ' + text;
       this.scan(joined, (start, end) => {
         out.add(joined.slice(start, end).toLowerCase());

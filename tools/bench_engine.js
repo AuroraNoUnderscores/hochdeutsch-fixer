@@ -8,7 +8,6 @@ const { performance } = require('node:perf_hooks');
 const E = require('../engine.js');
 const AC = require('../ac.js');
 const { S3FIFOCache } = require('../cache.js');
-const W = require('../wfst.js');
 const H = require('../hyphen_de.js');
 const TS = require('../typeset.js');
 
@@ -79,20 +78,9 @@ bench('Aho-Corasick meta scan (5KB text)', 1, () => {
   ac.distinct(longOrig);
 });
 
-bench('WFST semiring compound decompose (x50)', 50, () => {
-  const words = ['verwaltungsrat', 'straßenbahn', 'fahrradstation', 'offertenanfrage', 'zugsverbindung'];
-  for (let i = 0; i < 50; i++) W.decompose(words[i % words.length], { forceSplit: true });
-});
-
-bench('German Liang+WFST hyphenate (x100)', 100, () => {
+bench('German Liang+lexicon hyphenate (x100)', 100, () => {
   const words = ['Straßenbahn', 'Entscheidung', 'Krankenhaus', 'Pressemitteilung', 'Studierendenausweis'];
   for (let i = 0; i < 100; i++) H.hyphenatePositions(words[i % words.length]);
-});
-
-const kpWords = SAMPLE_PARAGRAPHS[0].split(' ');
-const wf = s => s.length * 7;
-bench('Knuth-Plass DP paragraph reflow (x20)', 20, () => {
-  for (let i = 0; i < 20; i++) TS.typesetParagraph(kpWords, wf, 7, 260, { autoHyphen: true });
 });
 
 bench('KKT simplex justification QP (x500)', 500, () => {

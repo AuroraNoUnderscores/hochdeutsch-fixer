@@ -448,7 +448,7 @@ globalThis.HD_PDFTEXT = (() => {
         const targets = new Float64Array(k).fill(spaceWidth);
         const lower = new Float64Array(k).fill(Math.min(spaceWidth * 0.6, avg * 0.9));
         const upper = new Float64Array(k).fill(Math.max(spaceWidth * 2.2, avg * 1.35));
-        const weights = TS.opticalGapWeights(strs);
+        const weights = TS.opticalGapWeights(strs, avail < k * spaceWidth);
         const sol = TS.projectBoxSimplex(targets, lower, upper, avail, weights);
         if (sol.feasible && sol.primalResidual < 1e-4) {
           let x = 0;

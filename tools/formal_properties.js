@@ -7,11 +7,6 @@
 
 const assert = require('node:assert/strict');
 const E = require('../engine.js');
-const AC = require('../ac.js');
-const W = require('../wfst.js');
-const B = require('../bayes.js');
-const C = require('../conformal.js');
-const DS = require('../discourse.js');
 const H = require('../hyphen_de.js');
 const TS = require('../typeset.js');
 
@@ -133,31 +128,7 @@ property('Rejection hold invariant: any stored rejection protects its exact occu
   assert.ok(r2.text.includes(rej.from), `rejected span "${rej.from}" was not preserved in "${r2.text}"`);
 });
 
-// 6. Tropical/Log/Expectation semiring Gibbs inequality & exact entropy non-negativity
-property('Semiring Gibbs free-energy inequality (-ln Z <= Viterbi) & H(Pi|w) >= 0 on random DAGs', 250, () => {
-  const L = 4 + Math.floor(rng() * 8);
-  const adj = Array.from({ length: L + 1 }, () => []);
-  const rev = Array.from({ length: L + 1 }, () => []);
-  // Guarantee at least one chain 0->1->...->L
-  for (let i = 0; i < L; i++) {
-    const e = { from: i, to: i + 1, part: 'a', fuge: '', cost: 0.5 + rng() * 4 };
-    adj[i].push(e); rev[i + 1].push(e);
-  }
-  // Add random shortcut edges
-  for (let k = 0; k < L * 2; k++) {
-    const u = Math.floor(rng() * L);
-    const v = u + 1 + Math.floor(rng() * (L - u));
-    const e = { from: u, to: v, part: 'ab', fuge: '', cost: 0.5 + rng() * 6 };
-    adj[u].push(e); rev[v].push(e);
-  }
-  const res = W.solveLattice({ word: 'x'.repeat(L), length: L, adj, rev });
-  assert.ok(res.valid);
-  assert.ok(res.negLogZ <= res.viterbiCost + 1e-11, 'Gibbs free energy must bound Viterbi from below');
-  assert.ok(res.entropyNats >= -1e-12, 'Shannon entropy must be non-negative');
-  assert.ok(res.posteriorTop > 0 && res.posteriorTop <= 1 + 1e-12);
-});
-
-// 7. KKT simplex projection optimality certificate on random box-constrained QPs
+// 6. KKT simplex projection optimality certificate on random box-constrained QPs
 property('KKT simplex projection primal/dual/complementary-slackness < 1e-10', 250, () => {
   const k = 2 + Math.floor(rng() * 14);
   const targets = Array.from({ length: k }, () => 2 + rng() * 6);
@@ -173,7 +144,7 @@ property('KKT simplex projection primal/dual/complementary-slackness < 1e-10', 2
   assert.ok(sol.kktMaxViolation < 1e-10);
 });
 
-// 8. Hyphenation round-trip & digraph integrity invariant
+// 7. Hyphenation round-trip & digraph integrity invariant
 property('German hyphenator preserves exact text and never splits ch/sch/ck/ph/th', 200, () => {
   const words = ['Fahrrad', 'Straßenbahn', 'Krankenhaus', 'Entscheidung', 'Bürgersteig', 'Pressemitteilung',
     'ausschließlich', 'waschen', 'machen', 'Zucker', 'Verwaltungsrat', 'Kantonsschule', 'Wissenschaftler',
@@ -184,4 +155,4 @@ property('German hyphenator preserves exact text and never splits ch/sch/ck/ph/t
   assert.ok(!/(?:c\u00ADh|s\u00ADch|sc\u00ADh|c\u00ADk|p\u00ADh|t\u00ADh)/i.test(hy), `digraph split in ${hy}`);
 });
 
-console.log(`\nAll ${propsPassed} formal properties verified (2,300 randomized trials, 0 failures).`);
+console.log(`\nAll ${propsPassed} formal properties verified (2,050 randomized trials, 0 failures).`);

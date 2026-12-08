@@ -1,8 +1,5 @@
-// Unit & optimality tests for Knuth-Plass DP & KKT L2 Justification (typeset.js).
+// Unit & optimality tests for KKT L2 Micro-Typography Justification (typeset.js).
 const assert = require('node:assert/strict');
-require('../lang_data.js');
-require('../wfst.js');
-require('../hyphen_de.js');
 const TS = require('../typeset.js');
 
 let passed = 0;
@@ -39,87 +36,23 @@ test('KKT projection achieves strictly lower L2 distortion than naive uniform sc
   assert.ok(sol.kktMaxViolation < 1e-10);
 });
 
-test('Knuth-Plass strictly beats greedy first-fit on river/badness paragraph', () => {
-  // Classic Knuth-Plass example where greedy jams line 1 and leaves a horrible river on line 2
-  const text = 'Die Entscheidung über das neue Fahrrad und die Straßenbahn im Krankenhaus war außerordentlich wichtig für alle Bürgersteige.';
-  const words = text.split(' ');
-  const widthFn = s => s.length * 7;
-  const spaceW = 7;
-  const lineWidth = 260;
+test('opticalGapWeights stretches punctuation gaps more and shrinks punctuation gaps less', () => {
+  const words = ['Ende.', 'Dann,', 'weiter', 'hier'];
+  const stretchW = TS.opticalGapWeights(words, false);
+  const shrinkW = TS.opticalGapWeights(words, true);
+  assert.ok(stretchW[0] > stretchW[1] && stretchW[1] > stretchW[2]);
+  assert.ok(shrinkW[0] < shrinkW[1] && shrinkW[1] < shrinkW[2]);
 
-  const kp = TS.typesetParagraph(words, widthFn, spaceW, lineWidth, { autoHyphen: true });
-  assert.ok(kp && kp.lines.length >= 2);
-  // Reconstruct full text removing soft hyphens added at line breaks
-  let recon = '';
-  kp.lines.forEach((l, li) => {
-    const lineWords = l.pieces.map(p => words[p.n].slice(p.a, p.b));
-    if (li > 0 && !kp.lines[li - 1].hyphenated) recon += ' ';
-    recon += lineWords.join(' ');
-  });
-  assert.equal(recon, text, 'Knuth-Plass output must preserve exact paragraph text');
+  // Stretching: sentence-ending period gap expands more than normal word gap
+  const targets = [4, 4, 4];
+  const lower = [2.4, 2.4, 2.4];
+  const upper = [8.0, 8.0, 8.0];
+  const stretched = TS.projectBoxSimplex(targets, lower, upper, 15.0, stretchW);
+  assert.ok(stretched.gaps[0] > stretched.gaps[2]);
 
-  // Compare total badness against greedy first-fit without hyphenation
-  let greedyMaxRatio = 0;
-  let i = 0;
-  while (i < words.length) {
-    let used = 0, cnt = 0;
-    while (i < words.length) {
-      const add = widthFn(words[i]) + (cnt ? spaceW : 0);
-      if (cnt && used + add > lineWidth) break;
-      used += add; cnt++; i++;
-    }
-    if (i < words.length && cnt > 1) {
-      const r = (lineWidth - used) / ((cnt - 1) * spaceW * 0.5);
-      if (r > greedyMaxRatio) greedyMaxRatio = r;
-    }
-  }
-  const kpMaxRatio = Math.max(...kp.lines.slice(0, -1).map(l => Math.abs(l.ratio)));
-  assert.ok(kpMaxRatio < greedyMaxRatio, `KP max ratio (${kpMaxRatio.toFixed(2)}) must beat greedy (${greedyMaxRatio.toFixed(2)})`);
+  // Shrinking: sentence-ending period gap stays wider (shrinks less) than normal word gap
+  const shrunk = TS.projectBoxSimplex(targets, lower, upper, 9.5, shrinkW);
+  assert.ok(shrunk.gaps[0] > shrunk.gaps[2]);
 });
 
-test('Knuth-Plass matches exhaustive brute-force global minimum on short paragraph', () => {
-  const words = ['Das', 'neue', 'Fahrrad', 'steht', 'auf', 'dem', 'großen', 'Bürgersteig', 'beim', 'Bahnhof.'];
-  const widthFn = s => s.length * 8;
-  const spaceW = 8;
-  const lineW = 200;
-  const nodes = TS.buildStream(words, widthFn, spaceW, { splits: null });
-  const kp = TS.breakLines(nodes, lineW, { tolerances: [3.0] });
-  assert.ok(kp, 'KP must find optimal solution');
-
-  // Exhaustively enumerate all 2^(n-1) word-break subsets
-  const n = words.length;
-  let bruteBest = Infinity;
-  for (let mask = 0; mask < (1 << (n - 1)); mask++) {
-    const lines = [];
-    let cur = [words[0]];
-    for (let j = 0; j < n - 1; j++) {
-      if (mask & (1 << j)) { lines.push(cur); cur = [words[j + 1]]; }
-      else cur.push(words[j + 1]);
-    }
-    lines.push(cur);
-
-    let dem = 0, prevFit = 1, feasible = true;
-    for (let li = 0; li < lines.length; li++) {
-      const ws = lines[li];
-      const wSum = ws.reduce((s, w) => s + widthFn(w), 0) + (ws.length - 1) * spaceW;
-      let ySum = 0, zSum = 0;
-      for (let k = 0; k < ws.length - 1; k++) {
-        const sf = /[.!?]$/.test(ws[k]) ? 1.35 : /[,;:]$/.test(ws[k]) ? 1.15 : 1.0;
-        ySum += spaceW * 0.5 * sf;
-        zSum += spaceW * 0.3333 / sf;
-      }
-      if (li === lines.length - 1) ySum += 1e9;
-      const r = wSum < lineW ? (ySum > 0 ? (lineW - wSum) / ySum : 10000)
-        : wSum > lineW ? (zSum > 0 ? (lineW - wSum) / zSum : -10000) : 0;
-      if (r < -1 || r > 3.0) { feasible = false; break; }
-      const b = TS.badness(r);
-      const fit = TS.fitnessClass(r);
-      dem += (10 + b) * (10 + b) + (Math.abs(fit - prevFit) > 1 ? 100 : 0);
-      prevFit = fit;
-    }
-    if (feasible && dem < bruteBest) bruteBest = dem;
-  }
-  assert.equal(kp.totalDemerits, bruteBest, `KP (${kp.totalDemerits}) must equal brute-force optimum (${bruteBest})`);
-});
-
-console.log(`\n${passed} Knuth-Plass & KKT typesetting tests passed`);
+console.log(`\n${passed} KKT typesetting tests passed`);

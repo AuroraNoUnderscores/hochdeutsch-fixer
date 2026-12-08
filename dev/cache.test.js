@@ -110,4 +110,19 @@ test('ghost queue promotes re-accessed evicted Small entries directly to Main', 
   assert.equal(c.get('revisit'), 2);
 });
 
+test('GhostQueue delete + re-add preserves live fingerprint across subsequent evictions', () => {
+  const { GhostQueue } = require('../cache.js');
+  const g = new GhostQueue(3);
+  g.add(1n);
+  g.add(2n);
+  g.delete(1n);
+  g.add(3n);
+  g.add(1n); // re-added as newest; should NOT be evicted when 4n arrives
+  g.add(4n); // evicts oldest (2n)
+  assert.equal(g.has(2n), false);
+  assert.equal(g.has(1n), true);
+  assert.equal(g.has(3n), true);
+  assert.equal(g.has(4n), true);
+});
+
 console.log(`\n${passed} S3-FIFO cache tests passed`);

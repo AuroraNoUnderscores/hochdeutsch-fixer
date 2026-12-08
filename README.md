@@ -447,7 +447,7 @@ originals (Pagella to Palatino, Termes to Times, Heros to Helvetica/Arial).
 
 - **Enabled**, and a per-site switch (`Alt+Shift+H` toggles the current site;
   `Alt+Shift+G` toggles change highlights). Turning it off restores the page without a reload.
-- **Hold `Alt` (Option) to peek** (~280 ms, outside text fields): live-reveals the
+- **Hold `Alt` (Option) to peek** (~250 ms, outside text fields): live-reveals the
   original Swiss text across the page without re-running the engine or dropping
   model picks; releasing `Alt` snaps back immediately. With highlights on,
   `Alt+Click` on a changed word puts it back immediately. Rejecting the same word
@@ -532,26 +532,16 @@ Edit `dictionary.js`, then hit Reload in `about:debugging`.
 Served over HTTP (`py -m http.server 8765 --directory hochdeutsch-fixer`; the
 browser may cache scripts between edits, so reload hard):
 
-- `test.js` — rules only, no model, 253 cases (`node test.js`).
-- `dev/ac.test.js`, `dev/cache.test.js`, `dev/diff.test.js`, `dev/wfst.test.js`,
-  `dev/bayes.test.js`, `dev/conformal.test.js`, `dev/discourse.test.js`,
-  `dev/homograph.test.js`, `dev/hyphen.test.js`, `dev/typeset.test.js`,
-  `dev/rejects.test.js` — unit tests for the Aho-Corasick automaton, S3-FIFO
-  cache, Patience-Myers token diff, Tropical/Log/Expectation-semiring WFST,
-  Hierarchical Empirical-Bayes / Wald SPRT dialect model, Split/Mondrian
-  conformal calibration, bitwise HPSG feature unification & possessive transfer,
-  morphosyntactic homograph engine, German Liang/WFST hyphenator, and Knuth-Plass
-  / KKT optimal PDF typesetter.
+- `test.js` — rules only, no model (`node test.js`).
+- `dev/ac.test.js`, `dev/cache.test.js`, `dev/diff.test.js`,
+  `dev/discourse.test.js`, `dev/homograph.test.js`, `dev/hyphen.test.js`,
+  `dev/typeset.test.js`, `dev/rejects.test.js` — unit tests for the Aho-Corasick
+  automaton, S3-FIFO cache, Patience-Myers token diff, possessive transfer &
+  kernel cue scoring, morphosyntactic homograph engine, German Liang/lexicon
+  hyphenator, KKT PDF justification solver, and per-host rejection rules.
 - `tools/formal_properties.js` — QuickCheck-style property-based fuzzer with
-  shrinking verifying 8 algebraic, numerical, and linguistic invariants across
-  2,300 randomized trials.
-- `tools/eval_gold_corpus.js` — evaluates `dev/benchmarks/gold_corpus.jsonl`
-  (17,336 multi-category regression cases) and verifies idempotence.
+  shrinking verifying 7 invariants across 2,050 randomized trials.
 - `tools/bench_engine.js` — bootstrapped 95% CI performance benchmark harness.
-- `training/` mathematical & linguistic pipelines (`build_lexicon.py`,
-  `wfst_train.py`, `liang_train.py`, `pitman_yor_lm.py`, `conformal_calibrate.py`,
-  `information_geometry.py`, `knuth_plass_verify.py`, `optimal_transport_eval.py`)
-  and compiled tables in `tools/data/` (excluded from the signed `.xpi`).
 - `dev/real.html` — for the *installed* extension, nothing stubbed: the 44 notes
   of the answer key as a plain page, graded after 20 s (`?wait=`). The Firefox
   build, installed into a fresh Firefox-engine profile, scores 43/44 there, the

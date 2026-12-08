@@ -93,6 +93,10 @@ test('distinctJoined matches full-string scan across boundary splits', () => {
     const direct = [...ac.distinct(ctx + ' ' + body)].sort();
     assert.deepEqual(joined, direct);
   }
+  // A cached match straddling the tail window must not cause a cross-boundary match to be skipped
+  const ac2 = new AC.AhoCorasick(['alpha beta', 'beta gamma'], { ignoreCase: true });
+  const ctx2 = 'xxxxx alpha beta';
+  assert.deepEqual([...ac2.distinctJoined(ctx2, 'gamma')].sort(), ['alpha beta', 'beta gamma']);
 });
 
 test('phrase automaton matches RegExp 1-for-1 across all dictionary phrases', () => {

@@ -10,19 +10,13 @@
   if (!root.HD_AC && typeof require === 'function') {
     try { require('./ac.js'); } catch {}
   }
-  if (!root.HD_WFST && typeof require === 'function') {
-    try { require('./wfst.js'); } catch {}
-  }
-  if (!root.HD_BAYES && typeof require === 'function') {
-    try { require('./bayes.js'); } catch {}
-  }
   if (!root.HD_DISCOURSE && typeof require === 'function') {
     try { require('./discourse.js'); } catch {}
   }
   if (!root.HD_HOMOGRAPH && typeof require === 'function') {
     try { require('./homograph.js'); } catch {}
   }
-  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST, B = root.HD_BAYES, DS = root.HD_DISCOURSE, HG = root.HD_HOMOGRAPH;
+  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, DS = root.HD_DISCOURSE, HG = root.HD_HOMOGRAPH;
 
   const ENDINGS = ['', 'e', 'en', 'er', 'es', 'em'];
   // How much better a candidate must score (in nats) before the model may
@@ -144,8 +138,8 @@
     if (!context) return null;
     const { odds, words } = context === text ? own : L.detect(context, null, w => swissWord(t, w));
     if (words < 3) return null;
-    return B ? B.hierarchicalPrior(odds, words, { cap: PRIOR_CAP, kappa: 4 })
-             : Object.fromEntries(Object.entries(odds).map(([l, o]) => [l, Math.max(-PRIOR_CAP, Math.min(PRIOR_CAP, o))]));
+    const shrink = words / (words + 4);
+    return Object.fromEntries(Object.entries(odds).map(([l, o]) => [l, PRIOR_CAP * Math.tanh((o * shrink) / PRIOR_CAP)]));
   }
 
   // Inside a German sentence, a run of two or more words that each read as
@@ -308,14 +302,15 @@
     const M = q1 - q0;
     if (N === 0 || M === 0) return [...pre, ...suf];
 
-    const maxD = N + M;
+    const maxD = Math.min(N + M, 512);
     const offset = maxD;
     const v = new Int32Array(2 * maxD + 1);
     const trace = [];
     let foundD = -1;
 
     for (let d = 0; d <= maxD; d++) {
-      trace.push(v.slice());
+      // Only indices [offset - d .. offset + d] are read during backtrace
+      trace.push(v.slice(offset - d, offset + d + 1));
       for (let k = -d; k <= d; k += 2) {
         let x;
         if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
@@ -330,14 +325,15 @@
       }
       if (foundD >= 0) break;
     }
+    if (foundD < 0) return [...pre, ...suf];
 
     const mid = [];
     let x = N, y = M;
     for (let d = foundD; d > 0; d--) {
       const prevV = trace[d];
       const k = x - y;
-      const prevK = (k === -d || (k !== d && prevV[offset + k - 1] < prevV[offset + k + 1])) ? k + 1 : k - 1;
-      const prevX = prevV[offset + prevK];
+      const prevK = (k === -d || (k !== d && prevV[d + k - 1] < prevV[d + k + 1])) ? k + 1 : k - 1;
+      const prevX = prevV[d + prevK];
       const prevY = prevX - prevK;
       while (x > prevX && y > prevY) {
         mid.push([p0 + x - 1, q0 + y - 1]);
@@ -692,19 +688,14 @@
   function germanPart(rest) {
     if (!L) return true;
     if (partCache.has(rest)) return partCache.get(rest);
-    let res = false;
-    if (W) {
-      res = W.decompose(rest, { allowLeadingFuge: true }).valid || (rest.length >= 6 && readsGerman(rest));
-    } else {
-      const ok = new Array(rest.length + 1).fill(false);
-      ok[rest.length] = true;
-      for (let i = rest.length - 3; i >= 0; i--)
-        for (let j = i + 3; j <= rest.length && !ok[i]; j++) {
-          if (!knownPart(rest.slice(i, j))) continue;
-          ok[i] = LINK.some(l => rest.startsWith(l, j) && ok[j + l.length]);
-        }
-      res = ok[0] || LINK.some(l => l && rest.startsWith(l) && ok[l.length]) || (rest.length >= 6 && readsGerman(rest));
-    }
+    const ok = new Array(rest.length + 1).fill(false);
+    ok[rest.length] = true;
+    for (let i = rest.length - 3; i >= 0; i--)
+      for (let j = i + 3; j <= rest.length && !ok[i]; j++) {
+        if (!knownPart(rest.slice(i, j))) continue;
+        ok[i] = LINK.some(l => rest.startsWith(l, j) && ok[j + l.length]);
+      }
+    const res = ok[0] || LINK.some(l => l && rest.startsWith(l) && ok[l.length]) || (rest.length >= 6 && readsGerman(rest));
     if (!root.HD_CACHE && partCache.size > 5000) partCache.clear();
     partCache.set(rest, res);
     return res;
@@ -1285,7 +1276,7 @@
     for (let x = nounIdx + 1; x < tokens.length; x++) {
       const tk = tokens[x];
       if (!tk.w) {
-        if (/[.!?;\n]/.test(tk.s)) break;
+        if (/[,.;!?\n]/.test(tk.s)) break;
         continue;
       }
       if (!free(tk)) break;
@@ -1625,6 +1616,19 @@
   // text Swiss, or one in a short text ("Die alten Velos stehen im Estrich.").
   const CHF = /(?<!\p{L})(?:CHF|SFr|Fr\.)(?!\p{L})|(?<!\p{L})Franken(?!\p{L})/u;
   const SWISS_MIN = 2, SHORT = 40;
+  // Unambiguously Austrian Standard German markers (rare/absent in Swiss prose)
+  // so Austrian text without ß is not misread as Swiss.
+  const AUSTRIAN_LEXEMES = new Set((
+    'jänner feber heuer marille marillen erdapfel erdäpfel paradeiser karfiol ' +
+    'fisolen ribisel ribiseln krenn topfen obers schlagobers palatschinke palatschinken ' +
+    'semmelbrösel faschiertes faschiertem sackerl sackerln trafik trafiken ' +
+    'beisl pickerl maturant maturanten maturantinnen landeshauptmann ' +
+    'magistrat magistratsabteilung gemeindebau kollektivvertrag ' +
+    'karenz karenzzeit hausbesorger stiegenhaus mistkübel mistkübeln gelse gelsen ' +
+    'schnitzelsemmel leberkäsesemmel melange verlängerter einspänner ' +
+    'kaiserschmarrn germ germteig powidl zwetschke zwetschken rauchfangkehrer'
+  ).split(' '));
+
   let swissSeen = { text: null, n: 0 };
   function swissEvidence(t, text) {
     if (swissSeen.text === text && swissSeen.t === t) return swissSeen;
@@ -1634,28 +1638,20 @@
     } else if (t.phraseRe) {
       t.phraseRe.lastIndex = 0; for (const m of text.match(t.phraseRe) || []) signs.add(m.toLowerCase());
     }
-    let words = 0, swissSS = 0, germanEszett = 0;
+    let words = 0;
+    const austrianSeen = new Set();
     for (const [w] of text.matchAll(/\p{L}+/gu)) {
       words++;
-      if (/ß/.test(w)) germanEszett++;
       const lower = w.toLowerCase();
+      if (AUSTRIAN_LEXEMES.has(lower)) austrianSeen.add(lower);
       const noun = findNoun(t, w);
       if (noun) { if (!GERMAN_TOO.has(w) && !t.cues.has(lower)) signs.add(lower); continue; }
       if (lookup(t, w) !== undefined || verb(t, w, '', '') !== undefined || D.zuegeln.finite[lower] || D.zuegeln.participle[lower]) { signs.add(lower); continue; }
-      if (/ss/.test(w) && (fixSS(w) !== w || D.ssWords?.[w] || D.ssCase?.[lower])) { signs.add(lower); swissSS++; }
+      if (/ss/.test(w) && (fixSS(w) !== w || D.ssWords?.[w] || D.ssCase?.[lower])) signs.add(lower);
     }
-    const austrianLex = B ? B.countAustrianMarkers(text) : 0;
-    const posterior = B ? B.dialectPosterior({
-      swissLexemes: Math.max(0, signs.size - (signs.has('CHF') ? 1 : 0) - swissSS),
-      swissSS,
-      germanEszett,
-      chfSignals: signs.has('CHF') ? 1 : 0,
-      austrianLex,
-      words,
-    }) : null;
-    const austrianGuard = austrianLex >= 2 && (signs.size === 0 || (signs.size === 1 && signs.has('CHF')));
+    const austrianGuard = austrianSeen.size >= 2 && (signs.size === 0 || (signs.size === 1 && signs.has('CHF')));
     swissSeen = {
-      t, text, n: signs.size, posterior,
+      t, text, n: signs.size,
       swiss: !austrianGuard && (signs.size >= SWISS_MIN || (signs.size >= 1 && words <= SHORT)),
     };
     return swissSeen;
@@ -1970,8 +1966,6 @@
     convert, rejection, candidates, renderPieces, choicesOf, explain, resolve, countChoices,
     isMeta, germanSpelling, swissSigns, isSwiss, segment, language, matchCase,
     TOKEN, splitAt, tokenDiff,
-    decomposeCompound: (w, opts) => W ? W.decompose(w, opts) : null,
-    dialectPosterior: (text, mode = 'neutral') => swissEvidence(tables(mode), text).posterior,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.HD_ENGINE = api;

@@ -79,11 +79,11 @@
   }
 
   // Bounded ghost set keyed by 64-bit fingerprints, evicted in strict FIFO order.
+  // JS Set preserves insertion order with O(1) has/add/delete and no stale ring entries.
   class GhostQueue {
     constructor(maxSize) {
       this.maxSize = Math.max(1, maxSize | 0);
       this._set = new Set();
-      this._ring = new RingDeque(Math.min(this.maxSize, 1024));
     }
 
     has(fp) { return this._set.has(fp); }
@@ -91,19 +91,16 @@
     add(fp) {
       if (this._set.has(fp)) return;
       while (this._set.size >= this.maxSize) {
-        const old = this._ring.shift();
-        if (old !== undefined) this._set.delete(old);
+        const oldest = this._set.values().next().value;
+        if (oldest === undefined) break;
+        this._set.delete(oldest);
       }
       this._set.add(fp);
-      this._ring.push(fp);
     }
 
     delete(fp) { this._set.delete(fp); }
 
-    clear() {
-      this._set.clear();
-      this._ring.clear();
-    }
+    clear() { this._set.clear(); }
 
     get size() { return this._set.size; }
   }

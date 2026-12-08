@@ -179,7 +179,7 @@ $('r-send').onclick = async () => {
   // Put the change back first, and wait for it: opening the form closes this popup.
   if (wrong) {
     const mine = { from: c.from, before: c.before, after: c.after, to: c.to, host };
-    const same = r => r.from === mine.from && r.before === mine.before && r.after === mine.after;
+    const same = r => r.from === mine.from && r.before === mine.before && r.after === mine.after && (r.host || null) === (mine.host || null);
     await browser.storage.local.set({ rejects: [...(s.rejects || []).filter(r => !same(r)), mine].slice(-500) });
   }
   const version = browser.runtime.getManifest?.().version ?? globalThis.chrome?.runtime?.getManifest?.().version ?? '';

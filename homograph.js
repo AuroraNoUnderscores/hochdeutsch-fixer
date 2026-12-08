@@ -86,7 +86,7 @@
     if (adjs.length && adjs.some(a => NEUT_DAT_ADJ.test(a)) && (IN_PREP.test(w1) || NEUT_DAT_DET.test(w1))) {
       return { decision: 'ß', fixed: false, reason: 'neut_dat_sg_idiom' };
     }
-    if (/^(?:in|mit|zu)$/i.test(w2) && /^(?:diesem|welchem|einem|hohem|vollem|gleichem|solchem|jenem)$/i.test(w1)) {
+    if (/^(?:in|mit|zu)$/i.test(w2) && /^(?:diesem|welchem|einem|solchem|jenem)$/i.test(w1)) {
       return { decision: 'ß', fixed: false, reason: 'neut_dat_sg_idiom' };
     }
 
@@ -121,12 +121,28 @@
     return { decision: null, fixed: false, reason: null };
   }
 
+  const MASSEN_NON_ADVERB_FOLLOW = /^(?:ist|war|sei|wäre|wird|wurde|würde|sind|waren|seien|wären|werden|wurden|würden|hat|hatte|haben|hatten|kann|konnte|können|muss|musste|müssen|soll|sollte|sollen|darf|durfte|dürfen|will|wollte|wollen|von|vom|aus|in|im|an|am|auf|mit|für|bei|beim|zu|zum|zur|nach|durch|gegen|ohne|um|und|oder|aber|sondern|denn|dass|weil|wenn|ob|als|wie|der|die|das|den|dem|des)$/i;
+  const MASSEN_GOV_VERB = /^(?:herrsch|regier|sieg|sprech|sprich|sprach|schreib|schrieb|bericht|denk|dach|urteil|klag|lach|wein|staun|erheb|erhob|steh|stand|flieg|flog|roll|feg|schweb|rag|thron)/i;
+
   function resolveMassen(tokens, i) {
-    // Fixed adverbial idiom: "über die Maßen"
+    // Fixed adverbial idiom: "über die Maßen <adj/adv>" (e.g. "über die Maßen erfolgreich",
+    // "über die Maßen hinaus"), NOT prepositional "Kontrolle über die Massen" or
+    // "Er herrscht über die Massen."
     const p1 = prevWordIdx(tokens, i);
     const p2 = p1 >= 0 ? prevWordIdx(tokens, p1) : -1;
     if (p1 >= 0 && p2 >= 0 && /^die$/i.test(tokens[p1].w) && /^über$/i.test(tokens[p2].w)) {
-      return { decision: 'ß', fixed: true, reason: 'idiom_ueber_die_massen' };
+      const p3 = prevWordIdx(tokens, p2);
+      const w3 = p3 >= 0 ? tokens[p3].w : '';
+      if (w3 && (isUpper(w3[0]) || MASSEN_GOV_VERB.test(w3))) {
+        return { decision: null, fixed: false, reason: null };
+      }
+      const n1 = nextWordIdx(tokens, i);
+      if (n1 >= 0) {
+        const nw = tokens[n1].w;
+        if (nw && !isUpper(nw[0]) && !MASSEN_NON_ADVERB_FOLLOW.test(nw)) {
+          return { decision: 'ß', fixed: true, reason: 'idiom_ueber_die_massen' };
+        }
+      }
     }
     return { decision: null, fixed: false, reason: null };
   }

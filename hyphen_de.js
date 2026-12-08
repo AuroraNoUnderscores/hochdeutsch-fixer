@@ -9,8 +9,8 @@
 (function (root) {
   'use strict';
 
-  if (!root.HD_WFST && typeof require === 'function') {
-    try { require('./wfst.js'); } catch {}
+  if (!root.HD_LANG && typeof require === 'function') {
+    try { require('./lang.js'); } catch {}
   }
 
   const VOWELS = new Set([...'aeiouäöüy']);
@@ -185,7 +185,10 @@
     '.b2', '.c2', '.d2', '.f2', '.g2', '.h2', '.k2', '.l2', '.m2', '.n2', '.p2', '.r2', '.s2', '.t2', '.v2', '.w2', '.z2',
   ];
 
-  const defaultTrie = new LiangTrie(CORE_DE_PATTERNS);
+  let _defaultTrie = null;
+  function getDefaultTrie() {
+    return (_defaultTrie ||= new LiangTrie(CORE_DE_PATTERNS));
+  }
 
   // ---------- Amtliche Regelung §107-§112 Phonotactic Syllabifier ----------
   // Splits a single morphological piece (already separated at compound boundaries)
@@ -278,17 +281,54 @@
     return cuts;
   }
 
+  // Lightweight compound boundary finder using lang.js's existing German word
+  // table (with ß -> ss folding) instead of allocating a separate per-frame trie.
+  const FUGEN = ['', 's', 'es', 'n', 'en', 'e'];
+  function findCompoundBoundaries(word) {
+    const L = root.HD_LANG;
+    if (!L) return [];
+    const n = word.length;
+    const minPart = 3;
+    const best = new Array(n + 1).fill(null);
+    best[n] = { cost: 0, next: -1 };
+    for (let i = n - minPart; i >= 0; i--) {
+      for (let j = i + minPart; j <= n; j++) {
+        if (i === 0 && j === n) continue; // require an interior split
+        const part = word.slice(i, j);
+        if (!L.german(part.replace(/ß/g, 'ss'))) continue;
+        for (let fi = 0; fi < FUGEN.length; fi++) {
+          const f = FUGEN[fi];
+          const j2 = j + f.length;
+          if (f && j2 >= n) continue;
+          if (j2 > n || (f && !word.startsWith(f, j))) continue;
+          if (!best[j2]) continue;
+          const cost = best[j2].cost + 10 + (f ? 1 : 0);
+          if (!best[i] || cost < best[i].cost) best[i] = { cost, next: j2 };
+        }
+      }
+    }
+    if (!best[0]) return [];
+    const bounds = [];
+    for (let cur = best[0].next; cur > 0 && cur < n; cur = best[cur].next) bounds.push(cur);
+    return bounds;
+  }
+
   // ---------- Full Morphological + Phonotactic + Liang Hyphenator ----------
   // Returns sorted array of valid hyphenation points in `word` (each with a
   // quality tier: 'morph' for compound/prefix breaks, 'syllable' for phonotactic).
-  const cache = root.HD_CACHE ? new root.HD_CACHE.S3FIFOCache(12000) : new Map();
+  let _cache = null;
+  function getCache() {
+    if (!_cache) _cache = root.HD_CACHE ? new root.HD_CACHE.S3FIFOCache(12000) : new Map();
+    return _cache;
+  }
 
-  function hyphenateDetailed(word, { leftMin = 2, rightMin = 2, useWfst = true } = {}) {
+  function hyphenateDetailed(word, { leftMin = 2, rightMin = 2, useCompound = true } = {}) {
     const clean = word.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '');
     const lead = word.indexOf(clean);
     if (!clean || clean.length < leftMin + rightMin) return [];
 
-    const key = clean.toLowerCase() + ':' + leftMin + ':' + rightMin + ':' + (useWfst ? 1 : 0);
+    const cache = getCache();
+    const key = clean.toLowerCase() + ':' + leftMin + ':' + rightMin + ':' + (useCompound ? 1 : 0);
     let cached = cache.get(key);
     if (!cached) {
       const lower = clean.toLowerCase();
@@ -300,18 +340,14 @@
         for (let i = 1; i < L - 1; i++) if (lower[i] === '-') morphBounds.add(i + 1);
       }
 
-      // 2. WFST compound boundaries (e.g. Fahr|rad, Stra-ßen|bahn, Ver-wal-tungs|rat)
-      const W = useWfst ? root.HD_WFST : null;
-      if (W && L >= 6 && !lower.includes('-')) {
-        const d = W.decompose(lower, { forceSplit: true });
-        if (d.valid && d.boundaries.length) {
-          for (const b of d.boundaries) {
-            const slicesSch = lower.slice(Math.max(0, b - 1), b + 2) === 'sch' || lower.slice(Math.max(0, b - 2), b + 1) === 'sch';
-            const slicesDigraph = INDIVISIBLE_2.has(lower.slice(b - 1, b + 1));
-            if (slicesSch || slicesDigraph) continue;
-            if (b >= leftMin && b <= L - rightMin && hasVowel(lower, 0, b) && hasVowel(lower, b, L)) {
-              morphBounds.add(b);
-            }
+      // 2. Lexicon compound boundaries (e.g. Fahr|rad, Stra-ßen|bahn, Ver-wal-tungs|rat)
+      if (useCompound && L >= 6 && !lower.includes('-')) {
+        for (const b of findCompoundBoundaries(lower)) {
+          const slicesSch = lower.slice(Math.max(0, b - 1), b + 2) === 'sch' || lower.slice(Math.max(0, b - 2), b + 1) === 'sch';
+          const slicesDigraph = INDIVISIBLE_2.has(lower.slice(b - 1, b + 1));
+          if (slicesSch || slicesDigraph) continue;
+          if (b >= leftMin && b <= L - rightMin && hasVowel(lower, 0, b) && hasVowel(lower, b, L)) {
+            morphBounds.add(b);
           }
         }
       }
@@ -351,6 +387,7 @@
       const segs = [0, ...sortedMorph, L];
       const byPos = new Map();
       for (const b of sortedMorph) byPos.set(b, 'morph');
+      const lv = getDefaultTrie().evaluate(lower);
 
       for (let s = 0; s < segs.length - 1; s++) {
         const a = segs[s], b = segs[s + 1];
@@ -359,7 +396,6 @@
           const absCut = a + relCut;
           if (absCut >= leftMin && absCut <= L - rightMin && !byPos.has(absCut)) {
             // Double-check against Liang digraph-forbid rules
-            const lv = defaultTrie.evaluate(lower);
             if (lv[absCut] === 0 || (lv[absCut] & 1) === 1 || lv[absCut] < 2) {
               byPos.set(absCut, 'syllable');
             }
@@ -391,7 +427,7 @@
 
   const api = {
     LiangTrie,
-    defaultTrie,
+    get defaultTrie() { return getDefaultTrie(); },
     CORE_DE_PATTERNS,
     syllabifyPiece,
     hyphenateDetailed,

@@ -1,7 +1,7 @@
-// Unit tests for German Liang + WFST morphological hyphenation (hyphen_de.js).
+// Unit tests for German Liang + lexicon morphological hyphenation (hyphen_de.js).
 const assert = require('node:assert/strict');
 require('../lang_data.js');
-require('../wfst.js');
+require('../lang.js');
 const H = require('../hyphen_de.js');
 
 let passed = 0;
