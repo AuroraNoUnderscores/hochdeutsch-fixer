@@ -1680,14 +1680,28 @@
       : here.slice(0, n) === was.slice(0, n);
     return matches ? n : -1;
   }
-  function hold(text, rejects) {
+  function hold(text, rejects, host = null) {
     const spans = [];
+    // Adaptive per-host lexical generalization: if the reader rejected the same
+    // word >= 2 times on the same host, protect all word-bounded occurrences of
+    // that word on this host so domain-specific jargon/names stay put.
+    const hostCounts = new Map();
+    if (host) {
+      for (const r of rejects || []) {
+        if (r?.from && r.host === host) hostCounts.set(r.from, (hostCounts.get(r.from) || 0) + 1);
+      }
+    }
+    const hostWide = new Set();
+    for (const [w, n] of hostCounts) if (n >= 2) hostWide.add(w);
+
     for (const r of rejects || []) {
       if (!r?.from) continue;
+      const isWide = hostWide.has(r.from);
       const startsLetter = /^\p{L}/u.test(r.from), endsLetter = /\p{L}$/u.test(r.from);
       for (let i = text.indexOf(r.from); i >= 0; i = text.indexOf(r.from, i + 1)) {
         const j = i + r.from.length;
         if ((startsLetter && /\p{L}/u.test(text.slice(i - 1, i))) || (endsLetter && /\p{L}/u.test(text.slice(j, j + 1)))) continue;
+        if (isWide) { spans.push([i, j, r.from]); continue; }
         const before = r.before || '', after = r.after || '';
         const b = sameSide(text.slice(Math.max(0, i - CTX), i), before, true);
         const a = sameSide(text.slice(j, j + CTX), after, false);
@@ -1717,7 +1731,7 @@
     // "in der Mehrzahl zu Massen"); rewriting those would say the opposite.
     if (opts.meta || (opts.context ? isMetaJoined(opts.context, text) : isMeta(text)))
       return { text, changes: 0, fixed: 0, pieces: [text] };
-    const held = hold(text, opts.rejects);
+    const held = hold(text, opts.rejects, opts.host || null);
     if (held) {
       const r = convert(held.text, { ...opts, rejects: null });
       for (const p of r.pieces.keys()) {

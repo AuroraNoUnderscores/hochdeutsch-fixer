@@ -203,6 +203,23 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   }
 });
 
+browser.commands?.onCommand?.addListener(async cmd => {
+  if (cmd === 'toggle-highlight') {
+    const { highlight = false } = await browser.storage.local.get('highlight');
+    await browser.storage.local.set({ highlight: !highlight });
+    return;
+  }
+  if (cmd === 'toggle-site') {
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    let h = null;
+    try { h = new URL(tab?.url || '').hostname || null; } catch {}
+    if (!h) return;
+    const { disabledSites = [] } = await browser.storage.local.get('disabledSites');
+    const next = disabledSites.includes(h) ? disabledSites.filter(x => x !== h) : [...disabledSites, h];
+    await browser.storage.local.set({ disabledSites: next });
+  }
+});
+
 // What the browser's own viewer is told about the browser (PdfStreamConverter's
 // getBrowserPrefs); the limits are the browser's defaults.
 let browserInfo = null;

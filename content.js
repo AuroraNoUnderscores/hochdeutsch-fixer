@@ -740,7 +740,7 @@
     const restore = () => nodes.forEach((n, i) => { if (n.nodeValue !== origs[i]) n.nodeValue = origs[i]; });
     const info = blockInfo(nodes[0]);
     // Text already in German spelling keeps its ss and its German words.
-    const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
+    const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects, host });
     const choices = r.pieces.some(p => typeof p === 'object');
     const run = { nodes, origs, orig, conv: r.changes ? r.text : orig, counted: r.changes, pieces: r.pieces };
 
@@ -814,42 +814,129 @@
       attr.el.getAttribute(attr.name) === attr.rec.conv;
   }
 
+  // Deduplicated First-Fit Decreasing (FFD) bin packing for cross-block eszett
+  // jobs in web pages: collapses dozens of per-paragraph DistilBERT WASM calls
+  // into 1-3 packed forward passes per viewport batch.
+  const PACK_MAX = 900;
+  function packWebJobs(flat) {
+    const packed = [], unpack = [], other = [];
+    const dedup = new Map();
+    flat.forEach((job, flatIdx) => {
+      if (job.type !== 'eszett') { other.push([job, flatIdx]); return; }
+      const sig = job.text + '\0' + job.offsets.join(',') + '\0' + (job.spans || []).map(s => s[0] + ':' + s[1]).join(',');
+      let entry = dedup.get(sig);
+      if (!entry) { entry = { job, flatIdxs: [] }; dedup.set(sig, entry); }
+      entry.flatIdxs.push(flatIdx);
+    });
+    const unique = [...dedup.values()].sort((a, b) => b.job.text.length - a.job.text.length);
+    const bins = [];
+    for (const item of unique) {
+      const len = item.job.text.length;
+      let bin = bins.find(b => b.text.length + 2 + len <= PACK_MAX);
+      if (!bin) { bin = { text: '', offsets: [], spans: [], members: [] }; bins.push(bin); }
+      const base = bin.text ? bin.text.length + 2 : 0;
+      if (bin.text) bin.text += '\n\n';
+      bin.text += item.job.text;
+      const offStart = bin.offsets.length;
+      for (const o of item.job.offsets) bin.offsets.push(o + base);
+      const spanStart = bin.spans.length;
+      for (const [a, b] of item.job.spans || []) bin.spans.push([a + base, b + base]);
+      for (const flatIdx of item.flatIdxs) {
+        bin.members.push({ flatIdx, offStart, offLen: item.job.offsets.length, spanStart, spanLen: (item.job.spans || []).length });
+      }
+    }
+    for (const bin of bins) {
+      packed.push({ type: 'eszett', text: bin.text, offsets: bin.offsets, spans: bin.spans });
+      unpack.push({ group: bin.members });
+    }
+    for (const [job, flatIdx] of other) { packed.push(job); unpack.push(flatIdx); }
+    return { packed, unpack };
+  }
+
+  function unpackWebPicks(picks, unpack, total) {
+    if (!Array.isArray(picks)) return null;
+    const out = new Array(total).fill(null);
+    unpack.forEach((u, k) => {
+      const res = picks[k];
+      if (typeof u === 'number') { out[u] = res; return; }
+      if (!res) return;
+      const ss = Array.isArray(res) ? res : res.ss;
+      const names = Array.isArray(res) ? null : res.names;
+      for (const m of u.group) {
+        out[m.flatIdx] = {
+          ss: Array.isArray(ss) ? ss.slice(m.offStart, m.offStart + m.offLen) : null,
+          names: Array.isArray(names) ? names.slice(m.spanStart, m.spanStart + m.spanLen) : null,
+        };
+      }
+    });
+    return out;
+  }
+
   async function pump() {
     if (pumping || !llm) return;
     pumping = true;
-    while (queue.length && active && llm) {
-      const { run, attr, pieces, fixed } = queue.shift();
-      if (!isQueueItemLive(run, attr)) continue;       // page moved on
-      let moved = false;
-      try {
-        // ranked: the model answered for this text (not loaded yet, or the
-        // background gone, and the rules' picks stand)
-        moved = await E.resolve(pieces, jobs => browser.runtime.sendMessage({ type: 'rank', jobs })
-          .then(picks => { if (picks && run) run.ranked = true; return picks; }));
-      } catch { /* background not available */ }
-      if (!moved || !active) { report(); continue; }   // names the model kept still count for the list
-      if (!isQueueItemLive(run, attr)) continue;
-      if (attr) {
-        const now = fixed + E.countChoices(pieces);
-        count += now - attr.rec.counted;
-        attr.rec.counted = now;
-        attr.rec.conv = E.renderPieces(pieces);
-        attr.el.setAttribute(attr.name, attr.rec.conv);
-        report();
-        continue;
+    try {
+      while (queue.length && active && llm) {
+        // Dequeue up to 12 live items per packed DistilBERT batch
+        const batch = [];
+        while (queue.length && batch.length < 12) {
+          const item = queue.shift();
+          if (isQueueItemLive(item.run, item.attr)) batch.push(item);
+        }
+        if (!batch.length) continue;
+
+        const flat = [];
+        const calls = [];
+        const resolvers = batch.map(item => E.resolve(item.pieces, rankJobs => new Promise(resolve => {
+          const start = flat.length;
+          for (const rj of rankJobs) flat.push(rj);
+          calls.push({ start, len: rankJobs.length, resolve, item });
+        })));
+
+        let picks = null;
+        if (flat.length) {
+          const { packed, unpack } = packWebJobs(flat);
+          try {
+            const raw = await browser.runtime.sendMessage({ type: 'rank', jobs: packed });
+            picks = unpackWebPicks(raw, unpack, flat.length);
+          } catch { /* background not available */ }
+        }
+        for (const c of calls) {
+          if (picks && c.item.run) c.item.run.ranked = true;
+          c.resolve(picks ? picks.slice(c.start, c.start + c.len) : null);
+        }
+        const movedList = await Promise.all(resolvers);
+        if (!active) break;
+
+        let changedAny = false;
+        batch.forEach((item, idx) => {
+          if (!movedList[idx] || !isQueueItemLive(item.run, item.attr)) return;
+          const { run, attr, pieces, fixed } = item;
+          if (attr) {
+            const now = fixed + E.countChoices(pieces);
+            count += now - attr.rec.counted;
+            attr.rec.counted = now;
+            attr.rec.conv = E.renderPieces(pieces);
+            attr.el.setAttribute(attr.name, attr.rec.conv);
+            changedAny = true;
+            return;
+          }
+          const text = E.renderPieces(pieces);
+          const convs = spread(run, text);
+          if (!convs) return;
+          const now = fixed + E.countChoices(pieces);
+          count += now - run.counted;
+          run.counted = now;
+          run.conv = text;
+          run.convs = convs;
+          write(run);
+          changedAny = true;
+        });
+        if (changedAny || picks) report();
       }
-      const text = E.renderPieces(pieces);
-      const convs = spread(run, text);
-      if (!convs) continue;
-      const now = fixed + E.countChoices(pieces);
-      count += now - run.counted;
-      run.counted = now;
-      run.conv = text;
-      run.convs = convs;
-      write(run);
-      report();
+    } finally {
+      pumping = false;
     }
-    pumping = false;
   }
 
   // ---------- text in attributes the reader sees ----------
@@ -891,7 +978,7 @@
       return;
     }
     const info = blockInfo({ parentElement: el });
-    const r = E.convert(value, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
+    const r = E.convert(value, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects, host });
     const choices = r.pieces.some(p => typeof p === 'object');
     if (old) dropAttr(el, name);                       // the page wrote it anew
     if (!r.changes && !choices) return;
@@ -907,20 +994,31 @@
 
   function walk(root) {
     if (root.nodeType === Node.TEXT_NODE) return fix(root);
-    if (root.nodeType !== Node.ELEMENT_NODE || !root.isConnected) return;
+    if ((root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) || !root.isConnected) return;
     // Phase 1 (reads only): discover runs, styles and viewport visibility
     // before mutating the DOM, avoiding forced synchronous layouts per run.
     const styleCache = new Map();
     const done = new Set();
     const discovered = [];
-    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    for (let n; (n = tw.nextNode());) {
-      const r = runRoot(n, styleCache);
-      if (!r || done.has(r)) continue;
-      done.add(r);
-      for (const run of runsIn(r, styleCache)) discovered.push({ run, visible: inView(run[0]) });
-    }
-    const attrEls = [root, ...root.querySelectorAll(ATTR_SEL)].filter(el => el.matches(ATTR_SEL));
+    const shadowRoots = [];
+    const scanTree = node => {
+      const tw = document.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      for (let n; (n = tw.nextNode());) {
+        if (n.nodeType === Node.ELEMENT_NODE) {
+          if (n.shadowRoot && !ownNode(n)) shadowRoots.push(n.shadowRoot);
+          continue;
+        }
+        const r = runRoot(n, styleCache);
+        if (!r || done.has(r)) continue;
+        done.add(r);
+        for (const run of runsIn(r, styleCache)) discovered.push({ run, visible: inView(run[0]) });
+      }
+    };
+    scanTree(root);
+    for (let si = 0; si < shadowRoots.length; si++) scanTree(shadowRoots[si]);
+    const attrEls = root.nodeType === Node.ELEMENT_NODE
+      ? [root, ...root.querySelectorAll(ATTR_SEL)].filter(el => el.matches(ATTR_SEL))
+      : [...root.querySelectorAll(ATTR_SEL)];
     // Phase 2 (compute & writes): convert runs and attributes, then enqueue once.
     const visibleItems = [], laterItems = [], attrItems = [];
     for (const { run, visible } of discovered) convert(run, { visible, visibleItems, laterItems, styleCache });
@@ -1104,6 +1202,47 @@
     }
     return { word, context, page: cleanPageUrl(), lang: document.documentElement.lang || '', wrong };
   }
+
+  // ---------- Zero-clutter QoL: Hold Alt to peek original & Alt+Click instant undo ----------
+  let peeking = false, peekTimer = null;
+  function setPeek(on) {
+    if (peeking === on || !active) return;
+    peeking = on;
+    for (const run of runs()) {
+      for (let i = 0; i < run.nodes.length; i++) {
+        const n = run.nodes[i];
+        if (!n.isConnected) continue;
+        const expect = on ? run.convs[i] : run.origs[i];
+        const target = on ? run.origs[i] : run.convs[i];
+        if (n.nodeValue === expect && expect !== target) n.nodeValue = target;
+      }
+    }
+  }
+  const isEditable = el => el && (el.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+  addEventListener('keydown', e => {
+    if (!active || e.key !== 'Alt' || e.repeat || e.ctrlKey || e.metaKey || e.shiftKey || isEditable(document.activeElement)) return;
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(() => setPeek(true), 280);
+  }, true);
+  const stopPeek = () => { clearTimeout(peekTimer); peekTimer = null; if (peeking) setPeek(false); };
+  addEventListener('keyup', e => { if (e.key === 'Alt') stopPeek(); }, true);
+  addEventListener('blur', stopPeek);
+  addEventListener('pointerdown', async e => {
+    if (!active || !highlight || !e.altKey || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const h = hit(e.clientX, e.clientY);
+    if (!h || h.from == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopPeek();
+    const rec = originals.get(h.node);
+    if (!rec) return;
+    const at = rec.orig.indexOf(h.from);
+    if (at < 0) return;
+    const mine = { ...E.rejection(rec.orig, at, at + h.from.length), to: h.to, host };
+    const s = await browser.storage.local.get('rejects');
+    const same = r => r.from === mine.from && r.before === mine.before && r.after === mine.after;
+    await browser.storage.local.set({ rejects: [...(s.rejects || []).filter(r => !same(r)), mine].slice(-500) });
+  }, true);
 
   browser.storage.onChanged.addListener(sync);
   browser.runtime.onMessage.addListener(msg => {
