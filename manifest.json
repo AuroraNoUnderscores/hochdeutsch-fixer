@@ -38,6 +38,7 @@
         "coverage.js",
         "german_too.js",
         "lang_data.js",
+        "cache.js",
         "lang.js",
         "ac.js",
         "engine.js",

@@ -7,6 +7,7 @@
 // count as German.
 (root => {
   if (!root.HD_LANG_DATA && typeof require === 'function') require('./lang_data.js');
+  if (!root.HD_CACHE && typeof require === 'function') { try { require('./cache.js'); } catch {} }
   const D = root.HD_LANG_DATA;
   const LANGS = Object.keys(D);
   let tables = null;
@@ -37,7 +38,7 @@
   }
 
   const WORD = /\p{L}+/gu;
-  const cache = new Map();
+  const cache = root.HD_CACHE ? new root.HD_CACHE.S3FIFOCache(24000) : new Map();
   // A word the caller knows to be German though the lists do not ("Velo",
   // "Grüezi": Swiss German vocabulary) costs at most this much in German, what
   // a word of moderate frequency costs there (1 in 100000 running words).
@@ -58,7 +59,7 @@
       let c = cache.get(w);
       if (!c) {
         c = LANGS.map(l => cost(w, l));
-        if (cache.size > 20000) cache.clear();
+        if (!root.HD_CACHE && cache.size > 20000) cache.clear();
         cache.set(w, c);
       }
       const own = known?.(m);
