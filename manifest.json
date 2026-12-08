@@ -45,6 +45,7 @@
         "bayes.js",
         "conformal.js",
         "discourse.js",
+        "homograph.js",
         "engine.js",
         "content.js"
       ],

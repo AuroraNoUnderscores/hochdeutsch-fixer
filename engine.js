@@ -19,7 +19,10 @@
   if (!root.HD_DISCOURSE && typeof require === 'function') {
     try { require('./discourse.js'); } catch {}
   }
-  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST, B = root.HD_BAYES, DS = root.HD_DISCOURSE;
+  if (!root.HD_HOMOGRAPH && typeof require === 'function') {
+    try { require('./homograph.js'); } catch {}
+  }
+  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST, B = root.HD_BAYES, DS = root.HD_DISCOURSE, HG = root.HD_HOMOGRAPH;
 
   const ENDINGS = ['', 'e', 'en', 'er', 'es', 'em'];
   // How much better a candidate must score (in nats) before the model may
@@ -779,83 +782,6 @@
     return null;
   }
 
-  // Grammar and physics checks that unambiguously settle "Masse" (f. sg., mass/crowd)
-  // over "Maße" (n. pl. dimensions, or archaic n. dat. sg. "in hohem Maße").
-  const DATIVE_PREP = /^(?:mit|von|aus|bei|zu|nach|seit|gegenüber|samt|nebst)$/i;
-  const FEM_SG_ONLY_DET = /^(?:eine|einer|jede|jeder|zur)$/i;
-  const FEM_DAT_DET = /^(?:der|einer|keiner|dieser|jener|welcher|solcher|jeder|meiner|deiner|seiner|ihrer|unserer|eurer)$/i;
-  const FEM_ADJ = /^[a-zäöüß]+(?:e|en|er)$/;
-  const NON_ACC_SG_VERB = /^(?:ist|war|sei|wäre|wird|wurde|würde|bleibt|blieb|beträgt|betrug|entspricht|entsprach|steigt|stieg|sinkt|sank|wächst|wuchs|hängt|hing|liegt|lag)$/i;
-  const CLAUSE_INIT_SG_VERB = /^(?:hat|hatte|besitzt|besaß|nimmt|nahm|kann|konnte|muss|musste|soll|sollte|darf|durfte|will|wollte|lässt|ließ|ergibt|erreicht|ändert|verändert|erhöht|verringert|vergrößert|verkleinert|verdoppelt|halbiert|spielt|wirkt|bewegt|beschleunigt|erfährt|führt|geht|kommt|strömt|strömte|drängt|drängte|stand|steht)$/i;
-  const PHYSICS_OWNER = /^(?:teilchens?|elektrons?|elektronen|protons?|protonen|neutrons?|neutronen|positrons?|photons?|bosons?|fermions?|quarks?|myons?|muons?|leptons?|hadrons?|atoms?|atome|moleküls?|moleküle|ions?|ionen|isotops?|nukleons?|atomkerns?|kerns?|planeten|sterns?|erde|sonne|mondes?|monds?|galaxie|massepunkts?|massepunktes|oszillators?|pendels?|gases?|wassers?|luft|substanz)$/i;
-  const MASS_VAR_AFTER = /^\s+(?:[mM](?:[₀-₉′']|_[a-zA-Z0-9]+|[0-9])?(?=$|[\s,.;:)\]=≈<>+\-*/·])|[μµ](?=$|[\s,.;:)\]=≈<>+\-*/·]))/u;
-  const MASS_UNIT_AFTER = /^\s*(?:[=≈~<>≤≥]|von\s+)\s*-?\d+(?:[.,]\d+)?(?:\s*[·×x*]\s*10\^?[-−+]?\d+)?\s*(?:k?g|mg|µg|μg|ng|pg|t|u|amu|Da|kDa|MeV|GeV|eV\/c|Kilogramm|Gramm|Milligramm|Mikrogramm|Tonnen?)\b/u;
-
-  function prevWordIdx(tokens, from) {
-    for (let x = from - 1; x >= 0; x--) {
-      if (!tokens[x].w) { if (/[.,;:!?()«»"„“”\n]/.test(tokens[x].s)) return -1; continue; }
-      return x;
-    }
-    return -1;
-  }
-
-  function nextWordIdx(tokens, from) {
-    for (let x = from + 1; x < tokens.length; x++) {
-      if (!tokens[x].w) { if (/[.,;:!?()«»"„“”\n]/.test(tokens[x].s)) return -1; continue; }
-      return x;
-    }
-    return -1;
-  }
-
-  function fixedMasse(tokens, i, text) {
-    const tok = tokens[i];
-    if (tok.w !== 'Masse') return false;
-    const after = text.slice(tok.at + tok.w.length);
-    if (MASS_VAR_AFTER.test(after) || MASS_UNIT_AFTER.test(after)) return true;
-
-    let cur = i;
-    const adjs = [];
-    for (let k = 0; k < 3; k++) {
-      const p = prevWordIdx(tokens, cur);
-      if (p < 0) break;
-      const pw = tokens[p].w;
-      if (FEM_SG_ONLY_DET.test(pw) || DATIVE_PREP.test(pw) || FEM_DAT_DET.test(pw) || /^die$/i.test(pw)) break;
-      if (FEM_ADJ.test(pw) && !NON_ACC_SG_VERB.test(pw)) { adjs.unshift(pw); cur = p; continue; }
-      break;
-    }
-    const p1 = prevWordIdx(tokens, cur);
-    const w1 = p1 >= 0 ? tokens[p1].w : '';
-    const p2 = p1 >= 0 ? prevWordIdx(tokens, p1) : -1;
-    const w2 = p2 >= 0 ? tokens[p2].w : '';
-
-    if (FEM_SG_ONLY_DET.test(w1)) return true;
-    if (DATIVE_PREP.test(w1) && (!adjs.length || adjs[0].endsWith('er'))) return true;
-    if (FEM_DAT_DET.test(w1) && DATIVE_PREP.test(w2)) return true;
-
-    let afterNP = i;
-    const n1 = nextWordIdx(tokens, i);
-    if (n1 >= 0 && /^(?:des|der|eines|einer|dieses|dieser|seines|ihres|unseres|jedes|jeder)$/i.test(tokens[n1].w)) {
-      let g = nextWordIdx(tokens, n1);
-      for (let k = 0; k < 2 && g >= 0 && /^[a-zäöüß]+en$/.test(tokens[g].w); k++) g = nextWordIdx(tokens, g);
-      if (g >= 0 && isUpper(tokens[g].w[0])) {
-        if (PHYSICS_OWNER.test(tokens[g].w)) return true;
-        afterNP = g;
-      }
-    }
-
-    if (/^die$/i.test(w1)) {
-      if (NON_ACC_SG_VERB.test(w2)) return true;
-      const nv = nextWordIdx(tokens, afterNP);
-      if (nv >= 0) {
-        const vw = tokens[nv].w;
-        if (NON_ACC_SG_VERB.test(vw)) return true;
-        const clauseStart = p2 < 0 || /^(?:und|oder|aber|denn|sondern|jedoch|allerdings)$/i.test(w2);
-        if (clauseStart && CLAUSE_INIT_SG_VERB.test(vw)) return true;
-      }
-    }
-    return false;
-  }
-
   function makeEszettPiece(t, tok, ruleWord, scopes, text, isFixed = false) {
     const w = tok.w;
     const form = w.toLowerCase();
@@ -937,6 +863,13 @@
       }
 
       if (t.amb.has(w)) {
+        if (!german && HG) {
+          const hgAmb = HG.resolve(tokens, i, text);
+          if (hgAmb.fixed) {
+            if (hgAmb.decision === 'ß') tok.s = t.amb.get(w);
+            continue;
+          }
+        }
         const verdict = decideCue(t.cues.get(lower), scopes, w);
         if (verdict === 1) tok.s = t.amb.get(w);          // topic settles it
         else if (verdict === null) tok.piece = { options: [w, t.amb.get(w)], pick: 0, conf: CONF.word }; // ask the model
@@ -949,15 +882,18 @@
       }
 
       const compounded = compound(t, w);
-      const isFixedMasse = !german && compounded == null && fixedMasse(tokens, i, text);
+      const hg = !german && compounded == null && HG ? HG.resolve(tokens, i, text) : null;
+      const isFixedHomo = !!hg?.fixed;
       // Text that already spells ß chose every ss itself.
-      const rule = german ? compounded : (isFixedMasse ? null : ssRule(t, w, compounded, tok, text, haystack, scopes));
+      const rule = german ? compounded
+        : isFixedHomo ? (hg.decision === 'ß' ? w.replace(/ss/g, 'ß') : null)
+        : ssRule(t, w, compounded, tok, text, haystack, scopes);
       // Every "ss" goes to the fine-tuned model (training/), which decides them
       // from context; the rules' answer is shown first and stands wherever the
       // model is off, unsure, or the word was rebuilt from a Swiss compound.
       if (!german && compounded == null && !allCaps(w) && /ss/.test(w) && !contrasted(haystack, w, w.replace(/ss/g, 'ß'))) {
         const ruleWord = typeof rule === 'string' ? rule : w;
-        tok.piece = makeEszettPiece(t, tok, ruleWord, scopes, text, isFixedMasse);
+        tok.piece = makeEszettPiece(t, tok, ruleWord, scopes, text, isFixedHomo);
         continue;
       }
       if (typeof rule === 'string') {
