@@ -10,7 +10,10 @@
   if (!root.HD_AC && typeof require === 'function') {
     try { require('./ac.js'); } catch {}
   }
-  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC;
+  if (!root.HD_WFST && typeof require === 'function') {
+    try { require('./wfst.js'); } catch {}
+  }
+  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, W = root.HD_WFST;
 
   const ENDINGS = ['', 'e', 'en', 'er', 'es', 'em'];
   // How much better a candidate must score (in nats) before the model may
@@ -675,22 +678,24 @@
   const knownPart = w => L.german(w) || COMPOUND_PARTS.has(w);
   const readsGerman = w => { const r = L.detect(w); return r.lang === 'de' && r.margin >= RARE_PART; };
   const germanWord = w => knownPart(w) || (w.length >= 5 && readsGerman(w));
-  const partCache = new Map();
+  const partCache = root.HD_CACHE ? new root.HD_CACHE.S3FIFOCache(8000) : new Map();
   function germanPart(rest) {
     if (!L) return true;
     if (partCache.has(rest)) return partCache.get(rest);
-    // ok[i]: rest from i on is made of words
-    const ok = new Array(rest.length + 1).fill(false);
-    ok[rest.length] = true;
-    for (let i = rest.length - 3; i >= 0; i--)
-      for (let j = i + 3; j <= rest.length && !ok[i]; j++) {
-        if (!knownPart(rest.slice(i, j))) continue;
-        ok[i] = LINK.some(l => rest.startsWith(l, j) && ok[j + l.length]);
-      }
-    // a linking element right after the Swiss part ("Offert|en|anfrage"); or a
-    // word too rare for the lists that plainly reads German ("geschnetzeltes")
-    const res = ok[0] || LINK.some(l => l && rest.startsWith(l) && ok[l.length]) || (rest.length >= 6 && readsGerman(rest));
-    if (partCache.size > 5000) partCache.clear();
+    let res = false;
+    if (W) {
+      res = W.decompose(rest, { allowLeadingFuge: true }).valid || (rest.length >= 6 && readsGerman(rest));
+    } else {
+      const ok = new Array(rest.length + 1).fill(false);
+      ok[rest.length] = true;
+      for (let i = rest.length - 3; i >= 0; i--)
+        for (let j = i + 3; j <= rest.length && !ok[i]; j++) {
+          if (!knownPart(rest.slice(i, j))) continue;
+          ok[i] = LINK.some(l => rest.startsWith(l, j) && ok[j + l.length]);
+        }
+      res = ok[0] || LINK.some(l => l && rest.startsWith(l) && ok[l.length]) || (rest.length >= 6 && readsGerman(rest));
+    }
+    if (!root.HD_CACHE && partCache.size > 5000) partCache.clear();
     partCache.set(rest, res);
     return res;
   }
@@ -1931,7 +1936,7 @@
   const api = {
     convert, rejection, candidates, renderPieces, choicesOf, explain, resolve, countChoices,
     isMeta, germanSpelling, swissSigns, isSwiss, segment, language, matchCase,
-    TOKEN, splitAt, tokenDiff,
+    TOKEN, splitAt, tokenDiff, decomposeCompound: (w, opts) => W ? W.decompose(w, opts) : null,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.HD_ENGINE = api;

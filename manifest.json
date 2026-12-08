@@ -41,6 +41,7 @@
         "cache.js",
         "lang.js",
         "ac.js",
+        "wfst.js",
         "engine.js",
         "content.js"
       ],
