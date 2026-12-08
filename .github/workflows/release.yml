@@ -46,6 +46,19 @@ jobs:
           node dev/spread.test.js
           node dev/pdf/text.test.mjs
           node dev/pdf/hooks.test.mjs
+          node dev/ac.test.js
+          node dev/cache.test.js
+          node dev/diff.test.js
+          node dev/wfst.test.js
+          node dev/bayes.test.js
+          node dev/conformal.test.js
+          node dev/discourse.test.js
+          node dev/homograph.test.js
+          node dev/hyphen.test.js
+          node dev/typeset.test.js
+          node dev/rejects.test.js
+          node tools/formal_properties.js
+          node tools/eval_gold_corpus.js
 
       - name: Sign with Mozilla
         if: steps.v.outputs.new == 'true'
