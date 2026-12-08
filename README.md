@@ -445,7 +445,13 @@ originals (Pagella to Palatino, Termes to Times, Heros to Helvetica/Arial).
 
 ## Settings (toolbar popup)
 
-- **Enabled**, and a per-site switch. Turning it off restores the page without a reload.
+- **Enabled**, and a per-site switch (`Alt+Shift+H` toggles the current site;
+  `Alt+Shift+G` toggles change highlights). Turning it off restores the page without a reload.
+- **Hold `Alt` (Option) to peek** (~250 ms, outside text fields): live-reveals the
+  original Swiss text across the page without re-running the engine or dropping
+  model picks; releasing `Alt` snaps back immediately. With highlights on,
+  `Alt+Click` on a changed word puts it back immediately. Rejecting the same word
+  twice on one host promotes it to an automatic per-host override.
 - **Flavour**: *Hamburg* (default — Rundstück, Sonnabend, Schlachter, Tischler,
   Abendbrot, Deern, Jung, schnacken, Moin, Tschüss) or *Neutral* (plain German
   Standard German: "Grüezi" is "Guten Tag", "Grüezi mitenand" "Hallo zusammen").
@@ -526,7 +532,16 @@ Edit `dictionary.js`, then hit Reload in `about:debugging`.
 Served over HTTP (`py -m http.server 8765 --directory hochdeutsch-fixer`; the
 browser may cache scripts between edits, so reload hard):
 
-- `test.html` — rules only, no model, 186 cases.
+- `test.js` — rules only, no model (`node test.js`).
+- `dev/ac.test.js`, `dev/cache.test.js`, `dev/diff.test.js`,
+  `dev/discourse.test.js`, `dev/homograph.test.js`, `dev/hyphen.test.js`,
+  `dev/typeset.test.js`, `dev/rejects.test.js` — unit tests for the Aho-Corasick
+  automaton, S3-FIFO cache, Patience-Myers token diff, possessive transfer &
+  kernel cue scoring, morphosyntactic homograph engine, German Liang/lexicon
+  hyphenator, KKT PDF justification solver, and per-host rejection rules.
+- `tools/formal_properties.js` — QuickCheck-style property-based fuzzer with
+  shrinking verifying 7 invariants across 2,050 randomized trials.
+- `tools/bench_engine.js` — bootstrapped 95% CI performance benchmark harness.
 - `dev/real.html` — for the *installed* extension, nothing stubbed: the 44 notes
   of the answer key as a plain page, graded after 20 s (`?wait=`). The Firefox
   build, installed into a fresh Firefox-engine profile, scores 43/44 there, the

@@ -24,12 +24,14 @@
   let reported = '', reportTimer = null, lateTimer = null, domVersion = 0;
   let highlight = false;
   let rejects = [];     // places the reader put back (engine.js, rejection)
+  let peeking = false, peekTimer = null;
 
   // Tell the background what this frame has done, so the popup can add up all
   // frames. Work often happens in an iframe the popup never talks to.
   function report() {
     clearTimeout(reportTimer);
     reportTimer = setTimeout(() => {
+      if (peeking) return;
       const { changes, names } = summary();
       const sig = JSON.stringify([count, pageMeta, changes, names]);
       if (sig === reported) return;
@@ -135,8 +137,12 @@
     CSS.highlights.delete('hd-changed');
     CSS.highlights.delete('hd-name');
     document.getElementById(STYLE_ID)?.remove();
+    for (const sr of observedShadows) {
+      if (!sr.host?.isConnected) { observedShadows.delete(sr); continue; }
+      sr.getElementById?.(STYLE_ID)?.remove();
+    }
     armHover();
-    if (!highlight || !active) return;
+    if (!highlight || !active || peeking) return;
     const changed = [], kept = [];
     const range = (node, a, b) => {
       const r = document.createRange();
@@ -150,12 +156,17 @@
     }
     CSS.highlights.set('hd-changed', new Highlight(...changed));
     CSS.highlights.set('hd-name', new Highlight(...kept));
-    const style = document.createElement('style');
-    style.id = STYLE_ID;
-    style.textContent = '::highlight(hd-changed){background-color:rgba(255,200,0,.45)}'
+    const cssText = '::highlight(hd-changed){background-color:rgba(255,200,0,.45)}'
       + '::highlight(hd-name){text-decoration:underline dotted #0a84ff 2px}'
       + '::highlight(hd-hover){background-color:rgba(255,170,0,.7)}';
-    (document.head || document.documentElement).append(style);
+    const addStyle = target => {
+      const style = document.createElement('style');
+      style.id = STYLE_ID;
+      style.textContent = cssText;
+      target.append(style);
+    };
+    addStyle(document.head || document.documentElement);
+    for (const sr of observedShadows) if (sr.host?.isConnected) addStyle(sr);
   }
 
   // ---------- the original, on hover ----------
@@ -174,7 +185,12 @@
   // lands on the nearest text even beside it, so the word's own boxes decide.
   function hit(x, y) {
     let node, off;
-    const pos = document.caretPositionFromPoint?.(x, y);
+    let pos = null;
+    if (document.caretPositionFromPoint) {
+      const srs = observedShadows.size ? [...observedShadows].filter(sr => sr.host?.isConnected) : null;
+      try { pos = srs?.length ? document.caretPositionFromPoint(x, y, { shadowRoots: srs }) : document.caretPositionFromPoint(x, y); }
+      catch { pos = document.caretPositionFromPoint(x, y); }
+    }
     if (pos) { node = pos.offsetNode; off = pos.offset; }
     else { const r = document.caretRangeFromPoint?.(x, y); node = r?.startContainer; off = r?.startOffset; }
     const rec = node && originals.get(node);
@@ -460,6 +476,12 @@
     let el = node.parentElement?.closest(BLOCK);
     while (el && el !== document.body && el.textContent.trim().length < 60 && el.parentElement)
       el = el.parentElement.closest(BLOCK);
+    if (!el) {
+      const rn = node.parentElement?.getRootNode?.();
+      if (rn && rn.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+        el = rn.textContent.trim().length >= 60 ? rn : (rn.host?.closest(BLOCK) || rn);
+      }
+    }
     if (!el) return { german: false, text: '' };
     const len = el.textContent.length;
     let info = blocks.get(el);
@@ -740,7 +762,7 @@
     const restore = () => nodes.forEach((n, i) => { if (n.nodeValue !== origs[i]) n.nodeValue = origs[i]; });
     const info = blockInfo(nodes[0]);
     // Text already in German spelling keeps its ss and its German words.
-    const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
+    const r = E.convert(orig, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects, host });
     const choices = r.pieces.some(p => typeof p === 'object');
     const run = { nodes, origs, orig, conv: r.changes ? r.text : orig, counted: r.changes, pieces: r.pieces };
 
@@ -808,48 +830,171 @@
   }
 
   function isQueueItemLive(run, attr) {
-    if (!attr) return current(run);
+    if (!attr) {
+      return run.nodes.every((n, i) =>
+        n.isConnected && originals.get(n) === run &&
+        n.nodeValue === (peeking ? run.origs[i] : run.convs[i]));
+    }
     return attr.el.isConnected &&
       attrs.get(attr.el)?.get(attr.name) === attr.rec &&
-      attr.el.getAttribute(attr.name) === attr.rec.conv;
+      attr.el.getAttribute(attr.name) === (peeking ? attr.rec.orig : attr.rec.conv);
+  }
+
+  // Deduplicated First-Fit Decreasing (FFD) bin packing for cross-block eszett
+  // jobs in web pages: collapses dozens of per-paragraph DistilBERT WASM calls
+  // into 1-3 packed forward passes per viewport batch, kept separate from
+  // general-LLM jobs so eszett-only items never block behind downloading the
+  // general model.
+  const PACK_MAX = 900;
+  function packWebJobs(flat) {
+    const eszettJobs = [], eszettUnpack = [], otherJobs = [], otherUnpack = [];
+    const dedup = new Map();
+    flat.forEach((job, flatIdx) => {
+      if (job.type !== 'eszett') { otherJobs.push(job); otherUnpack.push(flatIdx); return; }
+      const sig = job.text + '\0' + job.offsets.join(',') + '\0' + (job.spans || []).map(s => s[0] + ':' + s[1]).join(',');
+      let entry = dedup.get(sig);
+      if (!entry) { entry = { job, flatIdxs: [] }; dedup.set(sig, entry); }
+      entry.flatIdxs.push(flatIdx);
+    });
+    const unique = [...dedup.values()].sort((a, b) => b.job.text.length - a.job.text.length);
+    const bins = [];
+    for (const item of unique) {
+      const len = item.job.text.length;
+      let bin = bins.find(b => b.text.length + 2 + len <= PACK_MAX);
+      if (!bin) { bin = { text: '', offsets: [], spans: [], members: [] }; bins.push(bin); }
+      const base = bin.text ? bin.text.length + 2 : 0;
+      if (bin.text) bin.text += '\n\n';
+      bin.text += item.job.text;
+      const offStart = bin.offsets.length;
+      for (const o of item.job.offsets) bin.offsets.push(o + base);
+      const spanStart = bin.spans.length;
+      for (const [a, b] of item.job.spans || []) bin.spans.push([a + base, b + base]);
+      for (const flatIdx of item.flatIdxs) {
+        bin.members.push({ flatIdx, offStart, offLen: item.job.offsets.length, spanStart, spanLen: (item.job.spans || []).length });
+      }
+    }
+    for (const bin of bins) {
+      eszettJobs.push({ type: 'eszett', text: bin.text, offsets: bin.offsets, spans: bin.spans });
+      eszettUnpack.push({ group: bin.members });
+    }
+    return { eszettJobs, eszettUnpack, otherJobs, otherUnpack };
+  }
+
+  function applyResolvedItem(item, moved) {
+    if (!moved || !active || !isQueueItemLive(item.run, item.attr)) return false;
+    const { run, attr, pieces, fixed } = item;
+    if (attr) {
+      const now = fixed + E.countChoices(pieces);
+      count += now - attr.rec.counted;
+      attr.rec.counted = now;
+      attr.rec.conv = E.renderPieces(pieces);
+      if (!peeking) attr.el.setAttribute(attr.name, attr.rec.conv);
+      return true;
+    }
+    const text = E.renderPieces(pieces);
+    const convs = spread(run, text);
+    if (!convs) return false;
+    const now = fixed + E.countChoices(pieces);
+    count += now - run.counted;
+    run.counted = now;
+    run.conv = text;
+    run.convs = convs;
+    if (!peeking) write(run);
+    return true;
   }
 
   async function pump() {
     if (pumping || !llm) return;
     pumping = true;
-    while (queue.length && active && llm) {
-      const { run, attr, pieces, fixed } = queue.shift();
-      if (!isQueueItemLive(run, attr)) continue;       // page moved on
-      let moved = false;
-      try {
-        // ranked: the model answered for this text (not loaded yet, or the
-        // background gone, and the rules' picks stand)
-        moved = await E.resolve(pieces, jobs => browser.runtime.sendMessage({ type: 'rank', jobs })
-          .then(picks => { if (picks && run) run.ranked = true; return picks; }));
-      } catch { /* background not available */ }
-      if (!moved || !active) { report(); continue; }   // names the model kept still count for the list
-      if (!isQueueItemLive(run, attr)) continue;
-      if (attr) {
-        const now = fixed + E.countChoices(pieces);
-        count += now - attr.rec.counted;
-        attr.rec.counted = now;
-        attr.rec.conv = E.renderPieces(pieces);
-        attr.el.setAttribute(attr.name, attr.rec.conv);
-        report();
-        continue;
+    try {
+      while (queue.length && active && llm) {
+        // Dequeue up to 12 live items per packed DistilBERT batch
+        const batch = [];
+        while (queue.length && batch.length < 12) {
+          const item = queue.shift();
+          if (isQueueItemLive(item.run, item.attr)) batch.push(item);
+        }
+        if (!batch.length) continue;
+
+        const flat = [];
+        const calls = [];
+        const resolvers = batch.map(item => E.resolve(item.pieces, rankJobs => new Promise(resolve => {
+          const start = flat.length;
+          let needsOther = false;
+          for (const rj of rankJobs) {
+            if (rj.type !== 'eszett') needsOther = true;
+            flat.push(rj);
+          }
+          calls.push({ start, len: rankJobs.length, needsOther, resolve, item });
+        })));
+
+        const out = new Array(flat.length).fill(null);
+        let anyPicks = false;
+        const { eszettJobs, eszettUnpack, otherJobs, otherUnpack } = packWebJobs(flat);
+
+        const eszettP = eszettJobs.length
+          ? browser.runtime.sendMessage({ type: 'rank', jobs: eszettJobs }).catch(() => null)
+          : Promise.resolve(null);
+        const otherP = otherJobs.length
+          ? browser.runtime.sendMessage({ type: 'rank', jobs: otherJobs }).catch(() => null)
+          : Promise.resolve(null);
+
+        const rawEszett = await eszettP;
+        if (Array.isArray(rawEszett)) {
+          anyPicks = true;
+          eszettUnpack.forEach((u, k) => {
+            const res = rawEszett[k];
+            if (!res) return;
+            const ss = Array.isArray(res) ? res : res.ss;
+            const names = Array.isArray(res) ? null : res.names;
+            for (const m of u.group) {
+              out[m.flatIdx] = {
+                ss: Array.isArray(ss) ? ss.slice(m.offStart, m.offStart + m.offLen) : null,
+                names: Array.isArray(names) ? names.slice(m.spanStart, m.spanStart + m.spanLen) : null,
+              };
+            }
+          });
+        }
+        // Resolve and apply eszett-only items immediately without waiting for the general model
+        const eszettOnlyIdxs = [];
+        for (let ci = 0; ci < calls.length; ci++) {
+          const c = calls[ci];
+          if (c.needsOther) continue;
+          if (Array.isArray(rawEszett) && c.item.run) c.item.run.ranked = true;
+          c.resolve(Array.isArray(rawEszett) ? out.slice(c.start, c.start + c.len) : null);
+          eszettOnlyIdxs.push(batch.indexOf(c.item));
+        }
+        if (eszettOnlyIdxs.length) {
+          const movedEszett = await Promise.all(eszettOnlyIdxs.map(i => resolvers[i]));
+          let changed = false;
+          eszettOnlyIdxs.forEach((bi, k) => { if (applyResolvedItem(batch[bi], movedEszett[k])) changed = true; });
+          if (changed || Array.isArray(rawEszett)) report();
+        }
+
+        const rawOther = await otherP;
+        if (Array.isArray(rawOther)) {
+          anyPicks = true;
+          otherUnpack.forEach((flatIdx, k) => { out[flatIdx] = rawOther[k]; });
+        }
+        const mixedIdxs = [];
+        for (let ci = 0; ci < calls.length; ci++) {
+          const c = calls[ci];
+          if (!c.needsOther) continue;
+          if (anyPicks && c.item.run) c.item.run.ranked = true;
+          c.resolve(anyPicks ? out.slice(c.start, c.start + c.len) : null);
+          mixedIdxs.push(batch.indexOf(c.item));
+        }
+        if (mixedIdxs.length) {
+          const movedMixed = await Promise.all(mixedIdxs.map(i => resolvers[i]));
+          let changed = false;
+          mixedIdxs.forEach((bi, k) => { if (applyResolvedItem(batch[bi], movedMixed[k])) changed = true; });
+          if (changed || anyPicks) report();
+        }
+        if (!active) break;
       }
-      const text = E.renderPieces(pieces);
-      const convs = spread(run, text);
-      if (!convs) continue;
-      const now = fixed + E.countChoices(pieces);
-      count += now - run.counted;
-      run.counted = now;
-      run.conv = text;
-      run.convs = convs;
-      write(run);
-      report();
+    } finally {
+      pumping = false;
     }
-    pumping = false;
   }
 
   // ---------- text in attributes the reader sees ----------
@@ -891,7 +1036,7 @@
       return;
     }
     const info = blockInfo({ parentElement: el });
-    const r = E.convert(value, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects });
+    const r = E.convert(value, { mode, meta: pageMeta, context: info.text, german: pageGerman || info.eszett, swiss: pageSwiss, rejects, host });
     const choices = r.pieces.some(p => typeof p === 'object');
     if (old) dropAttr(el, name);                       // the page wrote it anew
     if (!r.changes && !choices) return;
@@ -905,22 +1050,51 @@
     }
   }
 
+  const OBS_OPTS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: [...ATTRS, 'data-hdfx-pdf'],
+  };
+  const observedShadows = new Set();
+  function observeShadow(sr) {
+    if (!sr || observedShadows.has(sr)) return;
+    observedShadows.add(sr);
+    if (observer) observer.observe(sr, OBS_OPTS);
+  }
+
   function walk(root) {
     if (root.nodeType === Node.TEXT_NODE) return fix(root);
-    if (root.nodeType !== Node.ELEMENT_NODE || !root.isConnected) return;
+    if ((root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) || !root.isConnected) return;
     // Phase 1 (reads only): discover runs, styles and viewport visibility
     // before mutating the DOM, avoiding forced synchronous layouts per run.
     const styleCache = new Map();
     const done = new Set();
     const discovered = [];
-    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    for (let n; (n = tw.nextNode());) {
-      const r = runRoot(n, styleCache);
-      if (!r || done.has(r)) continue;
-      done.add(r);
-      for (const run of runsIn(r, styleCache)) discovered.push({ run, visible: inView(run[0]) });
+    const shadowRoots = [];
+    const scanTree = node => {
+      const tw = document.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      for (let n; (n = tw.nextNode());) {
+        if (n.nodeType === Node.ELEMENT_NODE) {
+          if (n.shadowRoot && !ownNode(n)) shadowRoots.push(n.shadowRoot);
+          continue;
+        }
+        const r = runRoot(n, styleCache);
+        if (!r || done.has(r)) continue;
+        done.add(r);
+        for (const run of runsIn(r, styleCache)) discovered.push({ run, visible: inView(run[0]) });
+      }
+    };
+    scanTree(root);
+    for (let si = 0; si < shadowRoots.length; si++) {
+      observeShadow(shadowRoots[si]);
+      scanTree(shadowRoots[si]);
     }
-    const attrEls = [root, ...root.querySelectorAll(ATTR_SEL)].filter(el => el.matches(ATTR_SEL));
+    const attrEls = root.nodeType === Node.ELEMENT_NODE
+      ? [root, ...root.querySelectorAll(ATTR_SEL)].filter(el => el.matches(ATTR_SEL))
+      : [...root.querySelectorAll(ATTR_SEL)];
+    for (const sr of shadowRoots) attrEls.push(...sr.querySelectorAll(ATTR_SEL));
     // Phase 2 (compute & writes): convert runs and attributes, then enqueue once.
     const visibleItems = [], laterItems = [], attrItems = [];
     for (const { run, visible } of discovered) convert(run, { visible, visibleItems, laterItems, styleCache });
@@ -969,6 +1143,7 @@
     lateTimer = setTimeout(() => active && checkPage(true), 1500); // late-rendered articles
     observer = new MutationObserver(muts => {
       if (isPdfViewer()) { stop(); return; }
+      if (peeking) return;
       domVersion++;
       let hadRemoved = false;
       const added = [], dirtyRoots = new Set();
@@ -995,27 +1170,30 @@
       }
       if (reconvert) for (const n of reconvert) if (!originals.has(n) && n.isConnected) fix(n);
     });
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: [...ATTRS, 'data-hdfx-pdf'],
-    });
+    observer.observe(document.documentElement, OBS_OPTS);
+    for (const sr of observedShadows) if (sr.host?.isConnected) observer.observe(sr, OBS_OPTS);
+    armPeek(true);
     report();
   }
 
   function revert() {
+    armPeek(false);
+    clearTimeout(peekTimer);
+    peekTimer = null;
+    if (peeking) setPeek(false);
     clearTimeout(lateTimer);
     lateTimer = null;
     observer?.disconnect();
     observer = null;
+    for (const sr of observedShadows) sr.getElementById?.(STYLE_ID)?.remove();
+    observedShadows.clear();
     queue.length = 0;
     for (const [node, run] of originals) if (shows(run, node)) node.nodeValue = run.origs[run.nodes.indexOf(node)];
     originals.clear();
     for (const [el, map] of attrs) for (const [name, rec] of map) if (el.isConnected && el.getAttribute(name) === rec.conv) el.setAttribute(name, rec.orig);
     attrs.clear();
     count = 0;
+    paint();
     report();
   }
 
@@ -1103,6 +1281,118 @@
       }
     }
     return { word, context, page: cleanPageUrl(), lang: document.documentElement.lang || '', wrong };
+  }
+
+  // ---------- Zero-clutter QoL: Hold Alt/Option to peek original & Alt+Click instant undo ----------
+  // macOS-safe: recognizes AltLeft/AltRight and Swiss/German AltGraph layouts,
+  // drains MutationObserver records via takeRecords() so peeking does not trigger
+  // immediate re-conversion, cancels on any combo key (Option+Arrow/Cmd/etc.),
+  // recovers automatically if macOS steals focus and drops keyup, and suppresses
+  // macOS Option+Click link downloads when reverting inside <a>.
+  const isAltKey = e => e.code === 'AltLeft' || e.code === 'AltRight' || e.key === 'Alt' || e.key === 'AltGraph';
+  const deepActiveElement = () => {
+    let cur = document.activeElement;
+    while (cur?.shadowRoot?.activeElement) cur = cur.shadowRoot.activeElement;
+    return cur;
+  };
+  const isEditable = el => el && (el.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+
+  function setPeek(on) {
+    if (peeking === on || (on && !active)) return;
+    peeking = on;
+    for (const run of runs()) {
+      for (let i = 0; i < run.nodes.length; i++) {
+        const n = run.nodes[i];
+        if (!n.isConnected) continue;
+        const expect = on ? run.convs[i] : run.origs[i];
+        const target = on ? run.origs[i] : run.convs[i];
+        if (n.nodeValue === expect && expect !== target) n.nodeValue = target;
+      }
+    }
+    for (const [el, map] of attrs) {
+      if (!el.isConnected) continue;
+      for (const [name, rec] of map) {
+        const expect = on ? rec.conv : rec.orig;
+        const target = on ? rec.orig : rec.conv;
+        if (el.getAttribute(name) === expect && expect !== target) el.setAttribute(name, target);
+      }
+    }
+    // Synchronously discard mutation records generated by our own peek swap so
+    // MutationObserver never mistakes original Swiss text for an external edit.
+    observer?.takeRecords();
+    if (on) hide(true);
+    paint();
+    if (!on && active) report();
+  }
+
+  const stopPeek = () => {
+    clearTimeout(peekTimer);
+    peekTimer = null;
+    if (peeking) setPeek(false);
+  };
+
+  let suppressNextClick = false;
+  let peekArmed = false;
+
+  const onPeekKeyDown = e => {
+    if (!active) return;
+    if (!isAltKey(e)) {
+      if (peekTimer || peeking) stopPeek();
+      return;
+    }
+    if (e.repeat || e.ctrlKey || e.metaKey || e.shiftKey || isEditable(deepActiveElement())) return;
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(() => setPeek(true), 250);
+  };
+  const onPeekKeyUp = e => {
+    if ((peekTimer || peeking) && (isAltKey(e) || !e.altKey)) stopPeek();
+  };
+  const onPeekVis = () => { if (document.hidden) stopPeek(); };
+  const onPeekPointerOrWheel = e => { if ((peekTimer || peeking) && !e.altKey) stopPeek(); };
+  const onPeekClick = e => {
+    if (!suppressNextClick) return;
+    suppressNextClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  const onAltUndoPointerDown = async e => {
+    if ((peekTimer || peeking) && !e.altKey) stopPeek();
+    if (!active || !highlight || !e.altKey || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    // Restore converted text first if Hold-Alt peek already fired (>250 ms),
+    // otherwise hit() would see original text and miss the highlighted word.
+    if (peekTimer || peeking) stopPeek();
+    const h = hit(e.clientX, e.clientY);
+    if (!h || h.from == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    suppressNextClick = true;
+    setTimeout(() => { suppressNextClick = false; }, 400);
+    const rec = originals.get(h.node);
+    if (!rec) return;
+    let nearest = -1;
+    for (let i = rec.orig.indexOf(h.from); i >= 0; i = rec.orig.indexOf(h.from, i + 1)) {
+      if (nearest < 0 || Math.abs(i - h.a) < Math.abs(nearest - h.a)) nearest = i;
+    }
+    if (nearest < 0) return;
+    const mine = { ...E.rejection(rec.orig, nearest, nearest + h.from.length), to: h.to, host };
+    const s = await browser.storage.local.get('rejects');
+    const same = r => r.from === mine.from && r.before === mine.before && r.after === mine.after && (r.host || null) === (mine.host || null);
+    await browser.storage.local.set({ rejects: [...(s.rejects || []).filter(r => !same(r)), mine].slice(-500) });
+  };
+
+  function armPeek(want) {
+    if (want === peekArmed) return;
+    peekArmed = want;
+    const fn = want ? addEventListener : removeEventListener;
+    fn('keydown', onPeekKeyDown, true);
+    fn('keyup', onPeekKeyUp, true);
+    fn('blur', stopPeek);
+    if (want) document.addEventListener('visibilitychange', onPeekVis);
+    else document.removeEventListener('visibilitychange', onPeekVis);
+    fn('pointermove', onPeekPointerOrWheel, { passive: true, capture: true });
+    fn('wheel', onPeekPointerOrWheel, { passive: true, capture: true });
+    fn('click', onPeekClick, true);
+    fn('pointerdown', onAltUndoPointerDown, true);
   }
 
   browser.storage.onChanged.addListener(sync);

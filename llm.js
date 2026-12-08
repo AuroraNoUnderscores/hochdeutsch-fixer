@@ -162,13 +162,14 @@ export async function eszett(text, offsets, wordSpans = []) {
     const spans = alignTokens(piece, tokens);
     const { logits } = await model(enc);
     const L = logits.data, C = logits.dims[2];
+    const nameProbs = new Float64Array(NAME_KINDS.length);
     for (const [o, k] of want) {
       const rel = o - a;
       const t = spans.findIndex(s => s && s[0] <= rel && rel < s[1]);
       if (t < 0) continue;
       const i = (t + 1) * C;                                     // +1 for [CLS]
-      const e0 = Math.exp(L[i]), e1 = Math.exp(L[i + 1]);
-      probs[k] = e1 / (e0 + e1);
+      const d = L[i + 1] - L[i];
+      probs[k] = d >= 0 ? 1 / (1 + Math.exp(-d)) : Math.exp(d) / (1 + Math.exp(d));
     }
     if (C < 2 + NAME_KINDS.length) continue;
     hasNames = true;
@@ -177,11 +178,17 @@ export async function eszett(text, offsets, wordSpans = []) {
       spans.forEach((s, t) => {
         if (!s || s[1] <= s0 - a || s[0] >= s1 - a) return;
         const i = (t + 1) * C + 2;
-        const top = Math.max(...NAME_KINDS.map((_, c) => L[i + c]));
-        const e = NAME_KINDS.map((_, c) => Math.exp(L[i + c] - top));
-        const sum = e.reduce((x, y) => x + y, 0);
-        const p = 1 - e[0] / sum;
-        if (!best || p > best.p) best = { p, kind: NAME_KINDS[1 + e.slice(1).indexOf(Math.max(...e.slice(1)))] };
+        let top = -Infinity;
+        for (let c = 0; c < NAME_KINDS.length; c++) if (L[i + c] > top) top = L[i + c];
+        let sum = 0;
+        for (let c = 0; c < NAME_KINDS.length; c++) { nameProbs[c] = Math.exp(L[i + c] - top); sum += nameProbs[c]; }
+        for (let c = 0; c < NAME_KINDS.length; c++) nameProbs[c] /= sum;
+        const p = 1 - nameProbs[0];
+        let topKind = 1, topVal = nameProbs[1];
+        for (let c = 2; c < NAME_KINDS.length; c++) {
+          if (nameProbs[c] > topVal) { topVal = nameProbs[c]; topKind = c; }
+        }
+        if (!best || p > best.p) best = { p, kind: NAME_KINDS[topKind] };
       });
       names[k] = best;
     }

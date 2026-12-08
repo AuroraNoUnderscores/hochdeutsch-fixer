@@ -7,7 +7,16 @@
   if (!root.HD_DICT && typeof require === 'function') {
     require('./dictionary.js'); require('./morph.js'); require('./coverage.js'); require('./german_too.js'); require('./lang.js');
   }
-  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG;
+  if (!root.HD_AC && typeof require === 'function') {
+    try { require('./ac.js'); } catch {}
+  }
+  if (!root.HD_DISCOURSE && typeof require === 'function') {
+    try { require('./discourse.js'); } catch {}
+  }
+  if (!root.HD_HOMOGRAPH && typeof require === 'function') {
+    try { require('./homograph.js'); } catch {}
+  }
+  const D = root.HD_DICT, M = root.HD_MORPH, L = root.HD_LANG, AC = root.HD_AC, DS = root.HD_DISCOURSE, HG = root.HD_HOMOGRAPH;
 
   const ENDINGS = ['', 'e', 'en', 'er', 'es', 'em'];
   // How much better a candidate must score (in nats) before the model may
@@ -44,10 +53,13 @@
   const META_STRONG = new RegExp('(?<!\\p{L})(?:' + D.meta.strong + ')', 'giu');
   const META_SENTENCE = new RegExp('(?<!\\p{L})(?:' + D.meta.sentence + ')(?!\\p{L})', 'giu');
   const META_WEAK = new RegExp('(?<!\\p{L})(?:' + D.meta.weak + ')(?!\\p{L})', 'giu');
+  const AC_STRONG = AC?.fromPatternString(D.meta.strong, { ignoreCase: true, startBoundary: true, endBoundary: false }) || null;
+  const AC_SENTENCE = AC?.fromPatternString(D.meta.sentence, { ignoreCase: true, startBoundary: true, endBoundary: true }) || null;
+  const AC_WEAK = AC?.fromPatternString(D.meta.weak, { ignoreCase: true, startBoundary: true, endBoundary: true }) || null;
   const OPEN_QUOTE = /[«„“‚‹"'»]\s*$/;
   const CLOSE_QUOTE = /^\s*[»“”‘›"'«]/;
 
-  const distinct = (text, re) => new Set((text.match(re) || []).map(m => m.toLowerCase()));
+  const distinct = (text, re, ac) => ac ? ac.distinct(text) : new Set((text.match(re) || []).map(m => m.toLowerCase()));
 
   // distinct() of context + ' ' + text, the context's part kept between calls:
   // neighbouring paragraphs share their context. A global regex scans left to
@@ -78,8 +90,9 @@
     return out;
   }
   function isMetaJoined(context, text) {
-    const strong = distinctJoined(context, text, META_STRONG).size, clear = distinctJoined(context, text, META_SENTENCE).size;
-    const weak = distinctJoined(context, text, META_WEAK).size;
+    const strong = AC_STRONG ? AC_STRONG.distinctJoined(context, text).size : distinctJoined(context, text, META_STRONG).size;
+    const clear = AC_SENTENCE ? AC_SENTENCE.distinctJoined(context, text).size : distinctJoined(context, text, META_SENTENCE).size;
+    const weak = AC_WEAK ? AC_WEAK.distinctJoined(context, text).size : distinctJoined(context, text, META_WEAK).size;
     return strong >= 1 || clear >= 2 || (clear >= 1 && weak >= 1);
   }
 
@@ -91,9 +104,9 @@
   // ordinary .ch pages (news, shops, blogs), and "Duden" alone a law firm's page.
   function isMeta(text, level = 'block') {
     if (!text) return false;
-    const strong = distinct(text, META_STRONG).size, clear = distinct(text, META_SENTENCE).size;
+    const strong = distinct(text, META_STRONG, AC_STRONG).size, clear = distinct(text, META_SENTENCE, AC_SENTENCE).size;
     if (level === 'sentence') return strong + clear >= 1;
-    const weak = distinct(text, META_WEAK).size;
+    const weak = distinct(text, META_WEAK, AC_WEAK).size;
     if (level === 'page') return clear >= 3 || (strong >= 1 && strong + clear + weak >= 2);
     return strong >= 1 || clear >= 2 || (clear >= 1 && weak >= 1);
   }
@@ -125,7 +138,8 @@
     if (!context) return null;
     const { odds, words } = context === text ? own : L.detect(context, null, w => swissWord(t, w));
     if (words < 3) return null;
-    return Object.fromEntries(Object.entries(odds).map(([l, o]) => [l, Math.max(-PRIOR_CAP, Math.min(PRIOR_CAP, o))]));
+    const shrink = words / (words + 4);
+    return Object.fromEntries(Object.entries(odds).map(([l, o]) => [l, PRIOR_CAP * Math.tanh((o * shrink) / PRIOR_CAP)]));
   }
 
   // Inside a German sentence, a run of two or more words that each read as
@@ -207,8 +221,6 @@
   // ---------- shared text diff & word-splitting utilities ----------
 
   const TOKEN = /\p{L}+|\p{N}+(?:['’.,]\p{N}+)*|\s+|[^\p{L}\p{N}\s]/gu;   // 1'250'000 is one token
-  const DIFF_RESYNC = 3;     // tokens that must match again after a change
-  const DIFF_REACH = 40;     // how far, in tokens, a change may reach on either side
 
   // Split a word's replacement where the original was split ("Vel" "o").
   function splitAt(orig, repl, at) {
@@ -227,47 +239,201 @@
     return prefix;
   }
 
-  // Word-level differences between original text `a` and converted text `b`.
-  // Rewrites are local (a word, an article with its noun, a particle moved to
-  // the clause end), so after a mismatch the next few matching tokens are
-  // searched for nearby.
+  // Patience unique-token LIS anchoring: finds non-whitespace tokens unique in
+  // both slices and computes their Longest Increasing Subsequence in O(m log m)
+  // via binary search, splitting large paragraphs into small aligned subproblems.
+  function patienceAnchors(A, a0, a1, B, b0, b1) {
+    const countA = new Map();
+    const posA = new Map();
+    for (let i = a0; i < a1; i++) {
+      const s = A[i][0];
+      if (/^\s+$/.test(s)) continue;
+      countA.set(s, (countA.get(s) || 0) + 1);
+      posA.set(s, i);
+    }
+    const countB = new Map();
+    const posB = new Map();
+    for (let j = b0; j < b1; j++) {
+      const s = B[j][0];
+      if (/^\s+$/.test(s)) continue;
+      countB.set(s, (countB.get(s) || 0) + 1);
+      posB.set(s, j);
+    }
+    const pairs = [];
+    for (let i = a0; i < a1; i++) {
+      const s = A[i][0];
+      if (countA.get(s) === 1 && countB.get(s) === 1) {
+        pairs.push([i, posB.get(s)]);
+      }
+    }
+    if (!pairs.length) return [];
+    // Longest Increasing Subsequence over b-indices (O(k log k))
+    const tails = [];
+    const prev = new Int32Array(pairs.length).fill(-1);
+    for (let p = 0; p < pairs.length; p++) {
+      const bj = pairs[p][1];
+      let lo = 0, hi = tails.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (pairs[tails[mid]][1] < bj) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0) prev[p] = tails[lo - 1];
+      tails[lo] = p;
+    }
+    const lis = [];
+    for (let cur = tails[tails.length - 1]; cur >= 0; cur = prev[cur]) lis.push(pairs[cur]);
+    lis.reverse();
+    return lis;
+  }
+
+  // Myers O(ND) shortest edit script over token slices A[a0..a1) vs B[b0..b1).
+  // Returns aligned equal pairs [i, j] forming a guaranteed minimal edit script.
+  function myersMatches(A, a0, a1, B, b0, b1) {
+    // Trim common prefix and suffix first in O(min(N, M))
+    let p0 = a0, q0 = b0, p1 = a1, q1 = b1;
+    const pre = [];
+    while (p0 < p1 && q0 < q1 && A[p0][0] === B[q0][0]) { pre.push([p0++, q0++]); }
+    const suf = [];
+    while (p1 > p0 && q1 > q0 && A[p1 - 1][0] === B[q1 - 1][0]) { suf.push([--p1, --q1]); }
+    suf.reverse();
+
+    const N = p1 - p0;
+    const M = q1 - q0;
+    if (N === 0 || M === 0) return [...pre, ...suf];
+
+    const maxD = Math.min(N + M, 512);
+    const offset = maxD;
+    const v = new Int32Array(2 * maxD + 1);
+    const trace = [];
+    let foundD = -1;
+
+    for (let d = 0; d <= maxD; d++) {
+      // Only indices [offset - d .. offset + d] are read during backtrace
+      trace.push(v.slice(offset - d, offset + d + 1));
+      for (let k = -d; k <= d; k += 2) {
+        let x;
+        if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+          x = v[offset + k + 1];
+        } else {
+          x = v[offset + k - 1] + 1;
+        }
+        let y = x - k;
+        while (x < N && y < M && A[p0 + x][0] === B[q0 + y][0]) { x++; y++; }
+        v[offset + k] = x;
+        if (x >= N && y >= M) { foundD = d; break; }
+      }
+      if (foundD >= 0) break;
+    }
+    if (foundD < 0) return [...pre, ...suf];
+
+    const mid = [];
+    let x = N, y = M;
+    for (let d = foundD; d > 0; d--) {
+      const prevV = trace[d];
+      const k = x - y;
+      const prevK = (k === -d || (k !== d && prevV[d + k - 1] < prevV[d + k + 1])) ? k + 1 : k - 1;
+      const prevX = prevV[d + prevK];
+      const prevY = prevX - prevK;
+      while (x > prevX && y > prevY) {
+        mid.push([p0 + x - 1, q0 + y - 1]);
+        x--;
+        y--;
+      }
+      x = prevX;
+      y = prevY;
+    }
+    while (x > 0 && y > 0) {
+      mid.push([p0 + x - 1, q0 + y - 1]);
+      x--;
+      y--;
+    }
+    mid.reverse();
+    return [...pre, ...mid, ...suf];
+  }
+
+  function computeAlignedPairs(A, B) {
+    const N = A.length, M = B.length;
+    const pairs = [];
+    const solve = (a0, a1, b0, b1, allowPatience) => {
+      while (a0 < a1 && b0 < b1 && A[a0][0] === B[b0][0]) { pairs.push([a0++, b0++]); }
+      const tail = [];
+      while (a1 > a0 && b1 > b0 && A[a1 - 1][0] === B[b1 - 1][0]) { tail.push([--a1, --b1]); }
+      tail.reverse();
+      if (a0 < a1 && b0 < b1) {
+        if (allowPatience && (a1 - a0) + (b1 - b0) > 64) {
+          const anchors = patienceAnchors(A, a0, a1, B, b0, b1);
+          if (anchors.length) {
+            let ca = a0, cb = b0;
+            for (const [ai, bj] of anchors) {
+              solve(ca, ai, cb, bj, true);
+              pairs.push([ai, bj]);
+              ca = ai + 1;
+              cb = bj + 1;
+            }
+            solve(ca, a1, cb, b1, true);
+          } else {
+            for (const p of myersMatches(A, a0, a1, B, b0, b1)) pairs.push(p);
+          }
+        } else {
+          for (const p of myersMatches(A, a0, a1, B, b0, b1)) pairs.push(p);
+        }
+      }
+      for (const p of tail) pairs.push(p);
+    };
+    solve(0, N, 0, M, true);
+    return pairs;
+  }
+
+  // Word-level differences between original text `a` and converted text `b`,
+  // computed via Patience-anchored Myers O(ND) shortest edit script so even
+  // long, heavily rewritten paragraphs stay minimal, exact, and linear-ish.
   function tokenDiff(a, b) {
+    if (a === b) return [];
     const origTokens = [...a.matchAll(TOKEN)];
     const convTokens = [...b.matchAll(TOKEN)];
-    const out = [];
+    const aligned = computeAlignedPairs(origTokens, convTokens);
+    aligned.push([origTokens.length, convTokens.length]);
+
+    // Merge tiny whitespace-only islands separating adjacent changed words
+    // ("in der Offerte" -> "im Angebot" stays one coherent hunk rather than
+    // splitting on an interior space that happened to match).
+    const rawHunks = [];
     let i = 0, j = 0;
-
-    const tokensMatchFrom = (p, q) => {
-      for (let k = 0; k < DIFF_RESYNC; k++) {
-        if (p + k >= origTokens.length && q + k >= convTokens.length) return true;
-        if (origTokens[p + k]?.[0] !== convTokens[q + k]?.[0]) return false;
-      }
-      return true;
-    };
-
-    while (i < origTokens.length || j < convTokens.length) {
-      if (i < origTokens.length && j < convTokens.length && origTokens[i][0] === convTokens[j][0]) {
-        i++;
-        j++;
-        continue;
-      }
-      let best = null;
-      for (let dist = 1; dist <= 2 * DIFF_REACH && !best; dist++) {
-        const minDi = Math.max(0, dist - DIFF_REACH);
-        const maxDi = Math.min(dist, DIFF_REACH);
-        for (let di = minDi; di <= maxDi; di++) {
-          const dj = dist - di;
-          if (i + di <= origTokens.length && j + dj <= convTokens.length && tokensMatchFrom(i + di, j + dj)) {
-            best = [di, dj];
-            break;
+    for (const [ai, bj] of aligned) {
+      if (ai > i || bj > j) rawHunks.push([i, ai, j, bj]);
+      i = ai + 1;
+      j = bj + 1;
+    }
+    const hunks = [];
+    for (const h of rawHunks) {
+      const prev = hunks[hunks.length - 1];
+      if (prev) {
+        const gapA = h[0] - prev[1];
+        const gapB = h[2] - prev[3];
+        // Adjacent changed words separated only by whitespace ("Die Offerte" -> "Das Angebot",
+        // "in der Offerte" -> "im Angebot") form one coherent phrase hunk.
+        if (gapA === gapB && gapA > 0 && gapA <= 2) {
+          let onlySpace = true;
+          for (let g = prev[1]; g < h[0]; g++) {
+            if (!/^\s+$/.test(origTokens[g][0])) { onlySpace = false; break; }
+          }
+          if (onlySpace) {
+            prev[1] = h[1];
+            prev[3] = h[3];
+            continue;
           }
         }
       }
-      const [di, dj] = best || [origTokens.length - i, convTokens.length - j];
-      const rawFrom = origTokens.slice(i, i + di).map(m => m[0]).join('');
-      const rawTo = convTokens.slice(j, j + dj).map(m => m[0]).join('');
+      hunks.push(h);
+    }
 
-      let i0 = i, j0 = j;
+    const out = [];
+    for (const [hi0, hi1, hj0, hj1] of hunks) {
+      let i0 = hi0, i1 = hi1, j0 = hj0, j1 = hj1;
+      const rawFrom = origTokens.slice(i0, i1).map(m => m[0]).join('');
+      const rawTo = convTokens.slice(j0, j1).map(m => m[0]).join('');
+
       // A bare insertion or deletion ("… nach Bern" -> "… nach Bern um") reads
       // better with the word before it.
       if ((!rawFrom.trim() || !rawTo.trim()) && (rawFrom.trim() || rawTo.trim()) && i0 > 0 && j0 > 0) {
@@ -279,19 +445,18 @@
         }
       }
 
-      while (i0 < i + di && j0 < j + dj && /^\s+$/.test(origTokens[i0][0]) && /^\s+$/.test(convTokens[j0][0])) {
+      while (i0 < i1 && j0 < j1 && /^\s+$/.test(origTokens[i0][0]) && /^\s+$/.test(convTokens[j0][0])) {
         i0++;
         j0++;
       }
-      let i1 = i + di, j1 = j + dj;
       while (i1 > i0 && j1 > j0 && /^\s+$/.test(origTokens[i1 - 1][0]) && /^\s+$/.test(convTokens[j1 - 1][0])) {
         i1--;
         j1--;
       }
 
-      const origStart = i1 > i0 ? origTokens[i0].index : (origTokens[i]?.index ?? a.length);
+      const origStart = i1 > i0 ? origTokens[i0].index : (origTokens[hi0]?.index ?? a.length);
       const origEnd = i1 > i0 ? origTokens[i1 - 1].index + origTokens[i1 - 1][0].length : origStart;
-      const convSliceStart = j1 > j0 ? convTokens[j0].index : (convTokens[j]?.index ?? b.length);
+      const convSliceStart = j1 > j0 ? convTokens[j0].index : (convTokens[hj0]?.index ?? b.length);
       const sliceFrom = a.slice(origStart, origEnd);
       const sliceTo = convTokens.slice(j0, j1).map(m => m[0]).join('');
       const lead = sliceTo.length - sliceTo.trimStart().length;
@@ -307,8 +472,6 @@
           rawTo: sliceTo,
         });
       }
-      i += di;
-      j += dj;
     }
     return out;
   }
@@ -402,7 +565,8 @@
       .sort((a, b) => b[0].length - a[0].length);
     t.phraseMap = new Map();   // the Hamburg layer comes first and wins
     for (const [k, v] of phrases) if (!t.phraseMap.has(k)) t.phraseMap.set(k, v);
-    t.phraseRe = phrases.length && new RegExp(`(?<!\\p{L})(?:${phrases.map(([k]) => escapeRe(k)).join('|')})(?!\\p{L})`, 'gu');
+    t.phraseAc = AC && t.phraseMap.size ? new AC.AhoCorasick([...t.phraseMap.entries()], { ignoreCase: false, startBoundary: true, endBoundary: true }) : null;
+    t.phraseRe = !t.phraseAc && phrases.length && new RegExp(`(?<!\\p{L})(?:${phrases.map(([k]) => escapeRe(k)).join('|')})(?!\\p{L})`, 'gu');
     for (const line of D.ambiguous) { const [k, v] = line.split('>'); t.amb.set(k, v); }
     t.cues = new Map();
     t.ssCues = new Map();
@@ -520,11 +684,10 @@
   const knownPart = w => L.german(w) || COMPOUND_PARTS.has(w);
   const readsGerman = w => { const r = L.detect(w); return r.lang === 'de' && r.margin >= RARE_PART; };
   const germanWord = w => knownPart(w) || (w.length >= 5 && readsGerman(w));
-  const partCache = new Map();
+  const partCache = root.HD_CACHE ? new root.HD_CACHE.S3FIFOCache(8000) : new Map();
   function germanPart(rest) {
     if (!L) return true;
     if (partCache.has(rest)) return partCache.get(rest);
-    // ok[i]: rest from i on is made of words
     const ok = new Array(rest.length + 1).fill(false);
     ok[rest.length] = true;
     for (let i = rest.length - 3; i >= 0; i--)
@@ -532,10 +695,8 @@
         if (!knownPart(rest.slice(i, j))) continue;
         ok[i] = LINK.some(l => rest.startsWith(l, j) && ok[j + l.length]);
       }
-    // a linking element right after the Swiss part ("Offert|en|anfrage"); or a
-    // word too rare for the lists that plainly reads German ("geschnetzeltes")
     const res = ok[0] || LINK.some(l => l && rest.startsWith(l) && ok[l.length]) || (rest.length >= 6 && readsGerman(rest));
-    if (partCache.size > 5000) partCache.clear();
+    if (!root.HD_CACHE && partCache.size > 5000) partCache.clear();
     partCache.set(rest, res);
     return res;
   }
@@ -598,6 +759,11 @@
   function decideCue(cue, scopes, word) {
     if (!cue) return null;
     for (const hay of scopes) {
+      if (DS) {
+        const res = DS.kernelCueScore(hay, cue.pro, cue.contra, word);
+        if (res.verdict !== null) return res.verdict;
+        continue;
+      }
       const pro = cue.pro?.test(hay);
       const contra = cue.contra?.test(hay);
       if (pro && contra) return nearCueDistance(hay, cue.pro, word) <= nearCueDistance(hay, cue.contra, word) ? 1 : 0;
@@ -605,83 +771,6 @@
       if (contra) return 0;
     }
     return null;
-  }
-
-  // Grammar and physics checks that unambiguously settle "Masse" (f. sg., mass/crowd)
-  // over "Maße" (n. pl. dimensions, or archaic n. dat. sg. "in hohem Maße").
-  const DATIVE_PREP = /^(?:mit|von|aus|bei|zu|nach|seit|gegenüber|samt|nebst)$/i;
-  const FEM_SG_ONLY_DET = /^(?:eine|einer|jede|jeder|zur)$/i;
-  const FEM_DAT_DET = /^(?:der|einer|keiner|dieser|jener|welcher|solcher|jeder|meiner|deiner|seiner|ihrer|unserer|eurer)$/i;
-  const FEM_ADJ = /^[a-zäöüß]+(?:e|en|er)$/;
-  const NON_ACC_SG_VERB = /^(?:ist|war|sei|wäre|wird|wurde|würde|bleibt|blieb|beträgt|betrug|entspricht|entsprach|steigt|stieg|sinkt|sank|wächst|wuchs|hängt|hing|liegt|lag)$/i;
-  const CLAUSE_INIT_SG_VERB = /^(?:hat|hatte|besitzt|besaß|nimmt|nahm|kann|konnte|muss|musste|soll|sollte|darf|durfte|will|wollte|lässt|ließ|ergibt|erreicht|ändert|verändert|erhöht|verringert|vergrößert|verkleinert|verdoppelt|halbiert|spielt|wirkt|bewegt|beschleunigt|erfährt|führt|geht|kommt|strömt|strömte|drängt|drängte|stand|steht)$/i;
-  const PHYSICS_OWNER = /^(?:teilchens?|elektrons?|elektronen|protons?|protonen|neutrons?|neutronen|positrons?|photons?|bosons?|fermions?|quarks?|myons?|muons?|leptons?|hadrons?|atoms?|atome|moleküls?|moleküle|ions?|ionen|isotops?|nukleons?|atomkerns?|kerns?|planeten|sterns?|erde|sonne|mondes?|monds?|galaxie|massepunkts?|massepunktes|oszillators?|pendels?|gases?|wassers?|luft|substanz)$/i;
-  const MASS_VAR_AFTER = /^\s+(?:[mM](?:[₀-₉′']|_[a-zA-Z0-9]+|[0-9])?(?=$|[\s,.;:)\]=≈<>+\-*/·])|[μµ](?=$|[\s,.;:)\]=≈<>+\-*/·]))/u;
-  const MASS_UNIT_AFTER = /^\s*(?:[=≈~<>≤≥]|von\s+)\s*-?\d+(?:[.,]\d+)?(?:\s*[·×x*]\s*10\^?[-−+]?\d+)?\s*(?:k?g|mg|µg|μg|ng|pg|t|u|amu|Da|kDa|MeV|GeV|eV\/c|Kilogramm|Gramm|Milligramm|Mikrogramm|Tonnen?)\b/u;
-
-  function prevWordIdx(tokens, from) {
-    for (let x = from - 1; x >= 0; x--) {
-      if (!tokens[x].w) { if (/[.,;:!?()«»"„“”\n]/.test(tokens[x].s)) return -1; continue; }
-      return x;
-    }
-    return -1;
-  }
-
-  function nextWordIdx(tokens, from) {
-    for (let x = from + 1; x < tokens.length; x++) {
-      if (!tokens[x].w) { if (/[.,;:!?()«»"„“”\n]/.test(tokens[x].s)) return -1; continue; }
-      return x;
-    }
-    return -1;
-  }
-
-  function fixedMasse(tokens, i, text) {
-    const tok = tokens[i];
-    if (tok.w !== 'Masse') return false;
-    const after = text.slice(tok.at + tok.w.length);
-    if (MASS_VAR_AFTER.test(after) || MASS_UNIT_AFTER.test(after)) return true;
-
-    let cur = i;
-    const adjs = [];
-    for (let k = 0; k < 3; k++) {
-      const p = prevWordIdx(tokens, cur);
-      if (p < 0) break;
-      const pw = tokens[p].w;
-      if (FEM_SG_ONLY_DET.test(pw) || DATIVE_PREP.test(pw) || FEM_DAT_DET.test(pw) || /^die$/i.test(pw)) break;
-      if (FEM_ADJ.test(pw) && !NON_ACC_SG_VERB.test(pw)) { adjs.unshift(pw); cur = p; continue; }
-      break;
-    }
-    const p1 = prevWordIdx(tokens, cur);
-    const w1 = p1 >= 0 ? tokens[p1].w : '';
-    const p2 = p1 >= 0 ? prevWordIdx(tokens, p1) : -1;
-    const w2 = p2 >= 0 ? tokens[p2].w : '';
-
-    if (FEM_SG_ONLY_DET.test(w1)) return true;
-    if (DATIVE_PREP.test(w1) && (!adjs.length || adjs[0].endsWith('er'))) return true;
-    if (FEM_DAT_DET.test(w1) && DATIVE_PREP.test(w2)) return true;
-
-    let afterNP = i;
-    const n1 = nextWordIdx(tokens, i);
-    if (n1 >= 0 && /^(?:des|der|eines|einer|dieses|dieser|seines|ihres|unseres|jedes|jeder)$/i.test(tokens[n1].w)) {
-      let g = nextWordIdx(tokens, n1);
-      for (let k = 0; k < 2 && g >= 0 && /^[a-zäöüß]+en$/.test(tokens[g].w); k++) g = nextWordIdx(tokens, g);
-      if (g >= 0 && isUpper(tokens[g].w[0])) {
-        if (PHYSICS_OWNER.test(tokens[g].w)) return true;
-        afterNP = g;
-      }
-    }
-
-    if (/^die$/i.test(w1)) {
-      if (NON_ACC_SG_VERB.test(w2)) return true;
-      const nv = nextWordIdx(tokens, afterNP);
-      if (nv >= 0) {
-        const vw = tokens[nv].w;
-        if (NON_ACC_SG_VERB.test(vw)) return true;
-        const clauseStart = p2 < 0 || /^(?:und|oder|aber|denn|sondern|jedoch|allerdings)$/i.test(w2);
-        if (clauseStart && CLAUSE_INIT_SG_VERB.test(vw)) return true;
-      }
-    }
-    return false;
   }
 
   function makeEszettPiece(t, tok, ruleWord, scopes, text, isFixed = false) {
@@ -765,6 +854,13 @@
       }
 
       if (t.amb.has(w)) {
+        if (!german && HG) {
+          const hgAmb = HG.resolve(tokens, i, text);
+          if (hgAmb.fixed) {
+            if (hgAmb.decision === 'ß') tok.s = t.amb.get(w);
+            continue;
+          }
+        }
         const verdict = decideCue(t.cues.get(lower), scopes, w);
         if (verdict === 1) tok.s = t.amb.get(w);          // topic settles it
         else if (verdict === null) tok.piece = { options: [w, t.amb.get(w)], pick: 0, conf: CONF.word }; // ask the model
@@ -777,15 +873,18 @@
       }
 
       const compounded = compound(t, w);
-      const isFixedMasse = !german && compounded == null && fixedMasse(tokens, i, text);
+      const hg = !german && compounded == null && HG ? HG.resolve(tokens, i, text) : null;
+      const isFixedHomo = !!hg?.fixed;
       // Text that already spells ß chose every ss itself.
-      const rule = german ? compounded : (isFixedMasse ? null : ssRule(t, w, compounded, tok, text, haystack, scopes));
+      const rule = german ? compounded
+        : isFixedHomo ? (hg.decision === 'ß' ? w.replace(/ss/g, 'ß') : null)
+        : ssRule(t, w, compounded, tok, text, haystack, scopes);
       // Every "ss" goes to the fine-tuned model (training/), which decides them
       // from context; the rules' answer is shown first and stands wherever the
       // model is off, unsure, or the word was rebuilt from a Swiss compound.
       if (!german && compounded == null && !allCaps(w) && /ss/.test(w) && !contrasted(haystack, w, w.replace(/ss/g, 'ß'))) {
         const ruleWord = typeof rule === 'string' ? rule : w;
-        tok.piece = makeEszettPiece(t, tok, ruleWord, scopes, text, isFixedMasse);
+        tok.piece = makeEszettPiece(t, tok, ruleWord, scopes, text, isFixedHomo);
         continue;
       }
       if (typeof rule === 'string') {
@@ -1135,12 +1234,69 @@
     }
   }
 
+  // When a subject/topic noun changes grammatical gender between {m, n} and f
+  // ("Der Entscheid und seine Folgen" -> "Die Entscheidung und ihre Folgen"),
+  // update possessive determiners referring back to it, provided no competing
+  // subject or noun intervenes and never touching polite mid-sentence "Ihr*".
+  const CLAUSE_SUBJ = new Set(['ich', 'du', 'er', 'sie', 'es', 'wir', 'ihr', 'man']);
+  function isClauseTopicNoun(tokens, nounIdx) {
+    let cur = nounIdx - 1;
+    // Walk back past our own NP span
+    while (cur >= 0 && tokens[cur].skip) cur--;
+    if (cur >= 0 && tokens[cur].spanEnd >= nounIdx) cur--;
+    for (let x = cur; x >= 0; x--) {
+      const tk = tokens[x];
+      if (!tk.w) {
+        if (/[.!?;\n]/.test(tk.s)) return true;
+        continue;
+      }
+      const low = tk.w.toLowerCase();
+      if (CLAUSE_SUBJ.has(low)) return false;
+      // Another noun before us in the same clause means we may not be the possessor
+      if (isUpper(tk.w[0]) && x > 0 && !/^[.!?;\n\s]*$/.test(tokens[x - 1].s || '')) return false;
+    }
+    return true;
+  }
+
+  function nextNounFollows(tokens, idx) {
+    let k = idx + 1;
+    for (let steps = 0; steps < 3 && k < tokens.length; steps++) {
+      if (!isSpace(tokens[k])) return false;
+      const w = tokens[k + 1];
+      if (!w?.w) return false;
+      if (isUpper(w.w[0])) return true;
+      if (!M.splitAdj(w.w)) return false;
+      k += 2;
+    }
+    return false;
+  }
+
+  function rewritePossessiveDeterminers(tokens, nounIdx, oldCell, newCell, dep) {
+    if (!DS || !isClauseTopicNoun(tokens, nounIdx)) return;
+    for (let x = nounIdx + 1; x < tokens.length; x++) {
+      const tk = tokens[x];
+      if (!tk.w) {
+        if (/[,.;!?\n]/.test(tk.s)) break;
+        continue;
+      }
+      if (!free(tk)) break;
+      if (POLITE.has(tk.w)) continue;
+      const forms = DS.possessiveMap(tk.s, oldCell, newCell).map(f => matchCase(tk.s, f)).filter(f => f !== tk.s);
+      if (forms.length && nextNounFollows(tokens, x)) {
+        attachDependentPronoun(tk, forms, dep);
+        break;
+      }
+      if (isUpper(tk.w[0])) break; // an intervening noun blocks possessive ownership
+    }
+  }
+
   function followUps(tokens, i, oldCell, newCell, dep) {
     if (oldCell === newCell) return;
     // A pronoun only changes because the noun did; if the noun turns out to be
     // part of a name and is kept, so is the pronoun.
     rewriteRelativePronoun(tokens, i, oldCell, newCell, dep);
     if (oldCell === 'p' || newCell === 'p') return;
+    rewritePossessiveDeterminers(tokens, i, oldCell, newCell, dep);
     rewriteAnaphoricPronouns(tokens, i, oldCell, newCell, dep);
   }
 
@@ -1460,21 +1616,44 @@
   // text Swiss, or one in a short text ("Die alten Velos stehen im Estrich.").
   const CHF = /(?<!\p{L})(?:CHF|SFr|Fr\.)(?!\p{L})|(?<!\p{L})Franken(?!\p{L})/u;
   const SWISS_MIN = 2, SHORT = 40;
+  // Unambiguously Austrian Standard German markers (rare/absent in Swiss prose)
+  // so Austrian text without ß is not misread as Swiss.
+  const AUSTRIAN_LEXEMES = new Set((
+    'jänner feber heuer marille marillen erdapfel erdäpfel paradeiser karfiol ' +
+    'fisolen ribisel ribiseln krenn topfen obers schlagobers palatschinke palatschinken ' +
+    'semmelbrösel faschiertes faschiertem sackerl sackerln trafik trafiken ' +
+    'beisl pickerl maturant maturanten maturantinnen landeshauptmann ' +
+    'magistrat magistratsabteilung gemeindebau kollektivvertrag ' +
+    'karenz karenzzeit hausbesorger stiegenhaus mistkübel mistkübeln gelse gelsen ' +
+    'schnitzelsemmel leberkäsesemmel melange verlängerter einspänner ' +
+    'kaiserschmarrn germ germteig powidl zwetschke zwetschken rauchfangkehrer'
+  ).split(' '));
+
   let swissSeen = { text: null, n: 0 };
   function swissEvidence(t, text) {
     if (swissSeen.text === text && swissSeen.t === t) return swissSeen;
     const signs = new Set(CHF.test(text) ? ['CHF'] : []);
-    if (t.phraseRe) { t.phraseRe.lastIndex = 0; for (const m of text.match(t.phraseRe) || []) signs.add(m.toLowerCase()); }
+    if (t.phraseAc) {
+      t.phraseAc.scan(text, (s, e) => signs.add(text.slice(s, e).toLowerCase()));
+    } else if (t.phraseRe) {
+      t.phraseRe.lastIndex = 0; for (const m of text.match(t.phraseRe) || []) signs.add(m.toLowerCase());
+    }
     let words = 0;
+    const austrianSeen = new Set();
     for (const [w] of text.matchAll(/\p{L}+/gu)) {
       words++;
       const lower = w.toLowerCase();
+      if (AUSTRIAN_LEXEMES.has(lower)) austrianSeen.add(lower);
       const noun = findNoun(t, w);
       if (noun) { if (!GERMAN_TOO.has(w) && !t.cues.has(lower)) signs.add(lower); continue; }
       if (lookup(t, w) !== undefined || verb(t, w, '', '') !== undefined || D.zuegeln.finite[lower] || D.zuegeln.participle[lower]) { signs.add(lower); continue; }
       if (/ss/.test(w) && (fixSS(w) !== w || D.ssWords?.[w] || D.ssCase?.[lower])) signs.add(lower);
     }
-    swissSeen = { t, text, n: signs.size, swiss: signs.size >= SWISS_MIN || (signs.size >= 1 && words <= SHORT) };
+    const austrianGuard = austrianSeen.size >= 2 && (signs.size === 0 || (signs.size === 1 && signs.has('CHF')));
+    swissSeen = {
+      t, text, n: signs.size,
+      swiss: !austrianGuard && (signs.size >= SWISS_MIN || (signs.size >= 1 && words <= SHORT)),
+    };
     return swissSeen;
   }
 
@@ -1497,14 +1676,28 @@
       : here.slice(0, n) === was.slice(0, n);
     return matches ? n : -1;
   }
-  function hold(text, rejects) {
+  function hold(text, rejects, host = null) {
     const spans = [];
+    // Adaptive per-host lexical generalization: if the reader rejected the same
+    // word >= 2 times on the same host, protect all word-bounded occurrences of
+    // that word on this host so domain-specific jargon/names stay put.
+    const hostCounts = new Map();
+    if (host) {
+      for (const r of rejects || []) {
+        if (r?.from && r.host === host) hostCounts.set(r.from, (hostCounts.get(r.from) || 0) + 1);
+      }
+    }
+    const hostWide = new Set();
+    for (const [w, n] of hostCounts) if (n >= 2) hostWide.add(w);
+
     for (const r of rejects || []) {
       if (!r?.from) continue;
+      const isWide = hostWide.has(r.from);
       const startsLetter = /^\p{L}/u.test(r.from), endsLetter = /\p{L}$/u.test(r.from);
       for (let i = text.indexOf(r.from); i >= 0; i = text.indexOf(r.from, i + 1)) {
         const j = i + r.from.length;
         if ((startsLetter && /\p{L}/u.test(text.slice(i - 1, i))) || (endsLetter && /\p{L}/u.test(text.slice(j, j + 1)))) continue;
+        if (isWide) { spans.push([i, j, r.from]); continue; }
         const before = r.before || '', after = r.after || '';
         const b = sameSide(text.slice(Math.max(0, i - CTX), i), before, true);
         const a = sameSide(text.slice(j, j + CTX), after, false);
@@ -1534,7 +1727,7 @@
     // "in der Mehrzahl zu Massen"); rewriting those would say the opposite.
     if (opts.meta || (opts.context ? isMetaJoined(opts.context, text) : isMeta(text)))
       return { text, changes: 0, fixed: 0, pieces: [text] };
-    const held = hold(text, opts.rejects);
+    const held = hold(text, opts.rejects, opts.host || null);
     if (held) {
       const r = convert(held.text, { ...opts, rejects: null });
       for (const p of r.pieces.keys()) {
@@ -1546,7 +1739,13 @@
       return { ...r, text: held.back(r.text) };
     }
     let changes = 0;
-    if (t.phraseRe) text = text.replace(t.phraseRe, m => { changes++; return t.phraseMap.get(m); });
+    if (t.phraseAc) {
+      const pr = t.phraseAc.replace(text);
+      text = pr.text;
+      changes += pr.count;
+    } else if (t.phraseRe) {
+      text = text.replace(t.phraseRe, m => { changes++; return t.phraseMap.get(m); });
+    }
     text = text.replace(THOUSANDS, (m, int, dec) => {
       changes++;
       return int.replace(/['’]/g, '.') + (dec ? ',' + dec.slice(1) : '');

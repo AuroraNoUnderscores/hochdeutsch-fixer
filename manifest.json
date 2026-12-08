@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Hochdeutsch-Fixer",
-  "version": "3.7.6",
+  "version": "3.8.0",
   "description": "Replaces Swiss Standard German (Velo, parkieren, Spass …) with German Standard German, with a Hamburg flavour and a local baby LLM for the tricky calls.",
   "icons": {
     "48": "icon.svg",
@@ -23,6 +23,16 @@
     "default_title": "Hochdeutsch-Fixer",
     "default_popup": "popup.html"
   },
+  "commands": {
+    "toggle-site": {
+      "suggested_key": { "default": "Alt+Shift+H" },
+      "description": "Toggle Hochdeutsch-Fixer on the current site"
+    },
+    "toggle-highlight": {
+      "suggested_key": { "default": "Alt+Shift+G" },
+      "description": "Toggle change highlights on the page"
+    }
+  },
   "background": {
     "page": "background.html"
   },
@@ -38,7 +48,11 @@
         "coverage.js",
         "german_too.js",
         "lang_data.js",
+        "cache.js",
         "lang.js",
+        "ac.js",
+        "discourse.js",
+        "homograph.js",
         "engine.js",
         "content.js"
       ],
@@ -51,6 +65,8 @@
         "<all_urls>"
       ],
       "js": [
+        "hyphen_de.js",
+        "typeset.js",
         "pdftext.js",
         "pdfview.js"
       ],

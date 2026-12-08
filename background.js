@@ -5,7 +5,7 @@ import { load, score, eszett, MODEL } from './llm.js';
 import { download as pdfDownload, verify as pdfVerify, local as pdfLocal, localNative as pdfLocalNative, waitForNativeIdle } from './pdfnet.js';
 
 const state = { status: 'idle', progress: 0, decided: 0, error: null, model: MODEL };
-const cache = new Map();
+const cache = globalThis.HD_CACHE ? new globalThis.HD_CACHE.S3FIFOCache(24000) : new Map();
 const log = [];   // what the model recently did, for the popup
 
 function note(entry) {
@@ -23,7 +23,7 @@ let rankSeq = 0;
 const tabEpoch = new Map();
 const bumpTab = id => { if (id != null) tabEpoch.set(id, (tabEpoch.get(id) || 0) + 1); };
 browser.tabs?.onRemoved?.addListener(id => { bumpTab(id); tabCounts.delete(id); });
-browser.tabs?.onUpdated?.addListener((id, info) => { if (info.status === 'loading' || info.url) bumpTab(id); });
+browser.tabs?.onUpdated?.addListener((id, info) => { if (info.status === 'loading') bumpTab(id); });
 
 const yieldTick = () => new Promise(r => setTimeout(r, 0));
 
@@ -98,7 +98,7 @@ async function runRankJob(j, general) {
     margin: +margin.toFixed(1), kept: shy,
   });
   cache.set(key, best);
-  if (cache.size > 20000) cache.delete(cache.keys().next().value);
+  if (!globalThis.HD_CACHE && cache.size > 20000) cache.delete(cache.keys().next().value);
   state.decided++;
   return best;
 }
@@ -191,7 +191,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.type === 'tab-count') return Promise.resolve(tabTotal(msg.tabId));
   if (msg?.type === 'rank') return rank(msg.jobs, sender, { priority: msg.priority ?? 1, page: msg.page ?? null });
   if (msg?.type === 'rank-promote') { promoteRank(sender.tab?.id, msg.page); return Promise.resolve(true); }
-  if (msg?.type === 'llm-status') return Promise.resolve({ ...state, log: log.slice(0, 5) });
+  if (msg?.type === 'llm-status') return Promise.resolve({ ...state, cache: cache.stats?.() || null, log: log.slice(0, 5) });
   if (msg?.type === 'llm-load') { ensure().catch(() => {}); return Promise.resolve(true); }
   if (msg?.type === 'pdf-verify') return Promise.resolve(pdfVerify(msg.token, sender));
   if (msg?.type === 'pdf-download') return pdfVerify(msg.token, sender) ? pdfDownload(msg) : Promise.resolve();
@@ -200,6 +200,23 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.type === 'pdf-local-native') { bumpTab(sender.tab?.id); return pdfLocalNative(sender); }
   if (msg?.type === 'top-host') {
     try { return Promise.resolve(new URL(sender.tab?.url || '').hostname || null); } catch { return Promise.resolve(null); }
+  }
+});
+
+browser.commands?.onCommand?.addListener(async cmd => {
+  if (cmd === 'toggle-highlight') {
+    const { highlight = false } = await browser.storage.local.get('highlight');
+    await browser.storage.local.set({ highlight: !highlight });
+    return;
+  }
+  if (cmd === 'toggle-site') {
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    let h = null;
+    try { h = new URL(tab?.url || '').hostname || null; } catch {}
+    if (!h) return;
+    const { disabledSites = [] } = await browser.storage.local.get('disabledSites');
+    const next = disabledSites.includes(h) ? disabledSites.filter(x => x !== h) : [...disabledSites, h];
+    await browser.storage.local.set({ disabledSites: next });
   }
 });
 

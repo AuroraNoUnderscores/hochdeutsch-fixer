@@ -61,6 +61,23 @@ const cases = [
   ['Grilliertes Gemüse', 'Gegrilltes Gemüse'],
   ['Ein Velofahrer ist verunfallt.', 'Ein Radfahrer ist verunglückt.'],
 
+  // expanded Swiss lexicon: academia, transit/Fugen-s, household, culinary, idioms
+  ['Die Kantonsschule beginnt nach den Sportferien.', 'Das Gymnasium beginnt nach den Winterferien.'],
+  ['Der Wissenschafter kommt mit seiner Legi.', 'Der Wissenschaftler kommt mit seinem Studierendenausweis.'],
+  ['Die Zugsverbindung fällt wegen eines Zugsausfalls aus.', 'Die Zugverbindung fällt wegen eines Zugausfalls aus.'],
+  ['Er warf den Kehrichtsack in die Abwaschmaschine.', 'Er warf den Müllbeutel in die Spülmaschine.'],
+  ['Sie isst Birchermüesli und einen Nussgipfel mit Kaffeerahm.', 'Sie isst Birchermüsli und ein Nusshörnchen mit Kaffeesahne.'],
+  ['Das Fixleintuch und das Frottiertuch sind pflotschnass.', 'Das Spannbettlaken und das Handtuch sind klitschnass.'],
+  ['Hoi zäme! Die Polizei war rasch auf Platz.', 'Hallo zusammen! Die Polizei war rasch vor Ort.'],
+  ['Hoi zäme! Wir treffen uns im Vornherein.', 'Moin zusammen! Wir treffen uns von vornherein.', 'hamburg'],
+  ['Der Schweinsbraten und die Gschwellti schmecken gut.', 'Der Schweinebraten und die Pellkartoffeln schmecken gut.'],
+  ['Die Mietzinserhöhung kam in nützlicher Frist.', 'Die Mieterhöhung kam rechtzeitig.'],
+  // guards: standard-German compounds, participles, sacks, and Austrian prose stay intact
+  ['Der Schweinswal und die Schweinsohren im Schweinsleder.', 'Der Schweinswal und die Schweinsohren im Schweinsleder.'],
+  ['Die aneinander stossenden Platten erzeugen Reibung.', 'Die aneinander stoßenden Platten erzeugen Reibung.'],
+  ['Zement wird im 25-kg-Papiersack geliefert.', 'Zement wird im 25-kg-Papiersack geliefert.'],
+  ['Im Jänner gibt es Erdäpfel, Marillen, Paradeiser und Schlagobers.', 'Im Jänner gibt es Erdäpfel, Marillen, Paradeiser und Schlagobers.'],
+
   // ß
   ['Das macht Spass!', 'Das macht Spaß!'],
   ['Grüsse aus der Bahnhofstrasse', 'Grüße aus der Bahnhofstraße'],
