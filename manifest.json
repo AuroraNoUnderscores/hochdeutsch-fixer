@@ -57,6 +57,8 @@
         "<all_urls>"
       ],
       "js": [
+        "hyphen_de.js",
+        "typeset.js",
         "pdftext.js",
         "pdfview.js"
       ],
