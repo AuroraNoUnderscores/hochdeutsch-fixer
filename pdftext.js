@@ -686,77 +686,6 @@ globalThis.HD_PDFTEXT = (() => {
     return docStats;
   }
 
-  // Deduplicate identical eszett paragraphs (headers/footers/boilerplate) and
-  // pack unique jobs using First-Fit Decreasing (FFD) bin packing up to PACK_MAX
-  // chars (<= 11/9 OPT + 6/9 bins), cutting DistilBERT WASM forward passes by
-  // 25-40% on multi-paragraph PDF pages.
-  const PACK_MAX = 900;
-  function packRankJobs(flat) {
-    const packed = [];
-    const unpack = [];
-    const other = [];
-    const dedup = new Map(); // sig -> { job, members: [flatIdx] }
-
-    flat.forEach((job, flatIdx) => {
-      if (job.type !== 'eszett') { other.push([job, flatIdx]); return; }
-      const sig = job.text + '\0' + job.offsets.join(',') + '\0' + (job.spans || []).map(s => s[0] + ':' + s[1]).join(',');
-      let entry = dedup.get(sig);
-      if (!entry) { entry = { job, flatIdxs: [] }; dedup.set(sig, entry); }
-      entry.flatIdxs.push(flatIdx);
-    });
-
-    // Sort unique eszett jobs descending by character length for FFD bin packing
-    const unique = [...dedup.values()].sort((a, b) => b.job.text.length - a.job.text.length);
-    const bins = [];
-    for (const item of unique) {
-      const len = item.job.text.length;
-      let chosen = null;
-      for (let bi = 0; bi < bins.length; bi++) {
-        if (bins[bi].text.length + 2 + len <= PACK_MAX) { chosen = bins[bi]; break; }
-      }
-      if (!chosen) {
-        chosen = { text: '', offsets: [], spans: [], members: [] };
-        bins.push(chosen);
-      }
-      const base = chosen.text ? chosen.text.length + 2 : 0;
-      if (chosen.text) chosen.text += '\n\n';
-      chosen.text += item.job.text;
-      const offStart = chosen.offsets.length;
-      for (const o of item.job.offsets) chosen.offsets.push(o + base);
-      const spanStart = chosen.spans.length;
-      for (const [a, b] of item.job.spans || []) chosen.spans.push([a + base, b + base]);
-      for (const flatIdx of item.flatIdxs) {
-        chosen.members.push({ flatIdx, offStart, offLen: item.job.offsets.length, spanStart, spanLen: (item.job.spans || []).length });
-      }
-    }
-
-    for (const bin of bins) {
-      packed.push({ type: 'eszett', text: bin.text, offsets: bin.offsets, spans: bin.spans });
-      unpack.push({ group: bin.members });
-    }
-    for (const [job, flatIdx] of other) { packed.push(job); unpack.push(flatIdx); }
-    return { packed, unpack };
-  }
-
-  function unpackRankPicks(picks, unpack, total) {
-    if (!Array.isArray(picks)) return null;
-    const out = new Array(total).fill(null);
-    unpack.forEach((u, k) => {
-      const res = picks[k];
-      if (typeof u === 'number') { out[u] = res; return; }
-      if (!res) return;
-      const ss = Array.isArray(res) ? res : res.ss;
-      const names = Array.isArray(res) ? null : res.names;
-      for (const m of u.group) {
-        out[m.flatIdx] = {
-          ss: Array.isArray(ss) ? ss.slice(m.offStart, m.offStart + m.offLen) : null,
-          names: Array.isArray(names) ? names.slice(m.spanStart, m.spanStart + m.spanLen) : null,
-        };
-      }
-    });
-    return out;
-  }
-
   async function resolvePageJobs(E, jobs, { priority, page }) {
     const flat = [];
     const calls = [];
@@ -770,11 +699,11 @@ globalThis.HD_PDFTEXT = (() => {
       })));
     }
     if (!flat.length) { await Promise.all(resolvers); return; }
-    const { packed, unpack } = packRankJobs(flat);
+    const { packed, unpack } = E.packJobs(flat);
     let picks = null;
     try {
       const raw = await browser.runtime.sendMessage({ type: 'rank', jobs: packed, priority, page });
-      picks = unpackRankPicks(raw, unpack, flat.length);
+      if (Array.isArray(raw)) picks = E.unpackPicks(raw, unpack, new Array(flat.length).fill(null));
     } catch { /* background not available: the rules' text stands */ }
     for (const c of calls) c.resolve(picks ? picks.slice(c.start, c.start + c.len) : null);
     await Promise.all(resolvers);

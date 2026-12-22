@@ -62,5 +62,18 @@ check('diff finds local word change with offsets',
   diff('Die Offerte gilt.', 'Das Angebot gilt.'),
   [[0, 11, 'Die Offerte', 'Das Angebot']]);
 
+// Many texts' ss/ß jobs packed into few for the model, and the answers handed back
+{
+  const E = globalThis.HD_ENGINE;
+  const job = (text, offsets, spans) => ({ type: 'eszett', text, offsets, spans });
+  const jobs = [job('Strasse', [4], [[0, 7]]), { texts: ['a', 'b'] }, job('Die Masse', [6], []), job('Strasse', [4], [[0, 7]]), job('x'.repeat(899), [5], [])];
+  const { packed, unpack, eszett } = E.packJobs(jobs);
+  // each answer says what it is for: the letter at the offset, the text of the span
+  const picks = packed.map(j => (j.type === 'eszett' ? { ss: j.offsets.map(o => j.text.slice(o, o + 2)), names: j.spans.map(([a, b]) => j.text.slice(a, b)) } : 1));
+  const got = E.unpackPicks(picks, unpack, new Array(jobs.length).fill(null));
+  check('jobs packed: the same text once, the long one alone', [eszett, packed.length], [2, 3]);
+  check('answers back where they belong', got, [{ ss: ['ss'], names: ['Strasse'] }, 1, { ss: ['ss'], names: [] }, { ss: ['ss'], names: ['Strasse'] }, { ss: ['xx'], names: [] }]);
+}
+
 console.log(fail ? `\n${fail} failed` : '\nall passed');
 process.exit(fail ? 1 : 0);

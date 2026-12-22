@@ -840,46 +840,6 @@
       attr.el.getAttribute(attr.name) === (peeking ? attr.rec.orig : attr.rec.conv);
   }
 
-  // Deduplicated First-Fit Decreasing (FFD) bin packing for cross-block eszett
-  // jobs in web pages: collapses dozens of per-paragraph DistilBERT WASM calls
-  // into 1-3 packed forward passes per viewport batch, kept separate from
-  // general-LLM jobs so eszett-only items never block behind downloading the
-  // general model.
-  const PACK_MAX = 900;
-  function packWebJobs(flat) {
-    const eszettJobs = [], eszettUnpack = [], otherJobs = [], otherUnpack = [];
-    const dedup = new Map();
-    flat.forEach((job, flatIdx) => {
-      if (job.type !== 'eszett') { otherJobs.push(job); otherUnpack.push(flatIdx); return; }
-      const sig = job.text + '\0' + job.offsets.join(',') + '\0' + (job.spans || []).map(s => s[0] + ':' + s[1]).join(',');
-      let entry = dedup.get(sig);
-      if (!entry) { entry = { job, flatIdxs: [] }; dedup.set(sig, entry); }
-      entry.flatIdxs.push(flatIdx);
-    });
-    const unique = [...dedup.values()].sort((a, b) => b.job.text.length - a.job.text.length);
-    const bins = [];
-    for (const item of unique) {
-      const len = item.job.text.length;
-      let bin = bins.find(b => b.text.length + 2 + len <= PACK_MAX);
-      if (!bin) { bin = { text: '', offsets: [], spans: [], members: [] }; bins.push(bin); }
-      const base = bin.text ? bin.text.length + 2 : 0;
-      if (bin.text) bin.text += '\n\n';
-      bin.text += item.job.text;
-      const offStart = bin.offsets.length;
-      for (const o of item.job.offsets) bin.offsets.push(o + base);
-      const spanStart = bin.spans.length;
-      for (const [a, b] of item.job.spans || []) bin.spans.push([a + base, b + base]);
-      for (const flatIdx of item.flatIdxs) {
-        bin.members.push({ flatIdx, offStart, offLen: item.job.offsets.length, spanStart, spanLen: (item.job.spans || []).length });
-      }
-    }
-    for (const bin of bins) {
-      eszettJobs.push({ type: 'eszett', text: bin.text, offsets: bin.offsets, spans: bin.spans });
-      eszettUnpack.push({ group: bin.members });
-    }
-    return { eszettJobs, eszettUnpack, otherJobs, otherUnpack };
-  }
-
   function applyResolvedItem(item, moved) {
     if (!moved || !active || !isQueueItemLive(item.run, item.attr)) return false;
     const { run, attr, pieces, fixed } = item;
@@ -916,80 +876,39 @@
         }
         if (!batch.length) continue;
 
-        const flat = [];
-        const calls = [];
-        const resolvers = batch.map(item => E.resolve(item.pieces, rankJobs => new Promise(resolve => {
-          const start = flat.length;
-          let needsOther = false;
-          for (const rj of rankJobs) {
-            if (rj.type !== 'eszett') needsOther = true;
-            flat.push(rj);
-          }
-          calls.push({ start, len: rankJobs.length, needsOther, resolve, item });
-        })));
-
+        // Every item's jobs, asked together (E.packJobs). The ss/ß jobs go on
+        // their own, so text with nothing else never waits for the general model.
+        const flat = [], calls = [];
+        for (const item of batch) {
+          const moved = E.resolve(item.pieces, jobs => new Promise(answer => {
+            calls.push({ item, start: flat.length, len: jobs.length, answer, mixed: jobs.some(j => j.type !== 'eszett') });
+            flat.push(...jobs);
+          }));
+          if (calls.at(-1)?.item === item) calls.at(-1).moved = moved;
+        }
+        const { packed, unpack, eszett } = E.packJobs(flat);
+        const ask = jobs => (jobs.length ? browser.runtime.sendMessage({ type: 'rank', jobs }).catch(() => null) : null);
+        const answers = [ask(packed.slice(0, eszett)), ask(packed.slice(eszett))];
         const out = new Array(flat.length).fill(null);
-        let anyPicks = false;
-        const { eszettJobs, eszettUnpack, otherJobs, otherUnpack } = packWebJobs(flat);
-
-        const eszettP = eszettJobs.length
-          ? browser.runtime.sendMessage({ type: 'rank', jobs: eszettJobs }).catch(() => null)
-          : Promise.resolve(null);
-        const otherP = otherJobs.length
-          ? browser.runtime.sendMessage({ type: 'rank', jobs: otherJobs }).catch(() => null)
-          : Promise.resolve(null);
-
-        const rawEszett = await eszettP;
-        if (Array.isArray(rawEszett)) {
-          anyPicks = true;
-          eszettUnpack.forEach((u, k) => {
-            const res = rawEszett[k];
-            if (!res) return;
-            const ss = Array.isArray(res) ? res : res.ss;
-            const names = Array.isArray(res) ? null : res.names;
-            for (const m of u.group) {
-              out[m.flatIdx] = {
-                ss: Array.isArray(ss) ? ss.slice(m.offStart, m.offStart + m.offLen) : null,
-                names: Array.isArray(names) ? names.slice(m.spanStart, m.spanStart + m.spanLen) : null,
-              };
-            }
-          });
-        }
-        // Resolve and apply eszett-only items immediately without waiting for the general model
-        const eszettOnlyIdxs = [];
-        for (let ci = 0; ci < calls.length; ci++) {
-          const c = calls[ci];
-          if (c.needsOther) continue;
-          if (Array.isArray(rawEszett) && c.item.run) c.item.run.ranked = true;
-          c.resolve(Array.isArray(rawEszett) ? out.slice(c.start, c.start + c.len) : null);
-          eszettOnlyIdxs.push(batch.indexOf(c.item));
-        }
-        if (eszettOnlyIdxs.length) {
-          const movedEszett = await Promise.all(eszettOnlyIdxs.map(i => resolvers[i]));
-          let changed = false;
-          eszettOnlyIdxs.forEach((bi, k) => { if (applyResolvedItem(batch[bi], movedEszett[k])) changed = true; });
-          if (changed || Array.isArray(rawEszett)) report();
-        }
-
-        const rawOther = await otherP;
-        if (Array.isArray(rawOther)) {
-          anyPicks = true;
-          otherUnpack.forEach((flatIdx, k) => { out[flatIdx] = rawOther[k]; });
-        }
-        const mixedIdxs = [];
-        for (let ci = 0; ci < calls.length; ci++) {
-          const c = calls[ci];
-          if (!c.needsOther) continue;
-          if (anyPicks && c.item.run) c.item.run.ranked = true;
-          c.resolve(anyPicks ? out.slice(c.start, c.start + c.len) : null);
-          mixedIdxs.push(batch.indexOf(c.item));
-        }
-        if (mixedIdxs.length) {
-          const movedMixed = await Promise.all(mixedIdxs.map(i => resolvers[i]));
-          let changed = false;
-          mixedIdxs.forEach((bi, k) => { if (applyResolvedItem(batch[bi], movedMixed[k])) changed = true; });
-          if (changed || anyPicks) report();
-        }
+        // ranked: the model answered for this text (not loaded yet, or the
+        // background gone, and the rules' picks stand)
+        const settle = async (mixed, ranked) => {
+          const mine = calls.filter(c => c.mixed === mixed);
+          if (!mine.length) return;
+          for (const c of mine) {
+            if (ranked && c.item.run) c.item.run.ranked = true;
+            c.answer(ranked ? out.slice(c.start, c.start + c.len) : null);
+          }
+          const moved = await Promise.all(mine.map(c => c.moved));
+          const changed = mine.filter((c, k) => applyResolvedItem(c.item, moved[k])).length;
+          if (changed || ranked) report();   // names the model kept still count for the list
+        };
+        const forEszett = await answers[0];
+        if (Array.isArray(forEszett)) E.unpackPicks(forEszett, unpack.slice(0, eszett), out);
+        await settle(false, Array.isArray(forEszett));
+        const forOthers = await answers[1];
+        if (Array.isArray(forOthers)) E.unpackPicks(forOthers, unpack.slice(eszett), out);
+        await settle(true, Array.isArray(forEszett) || Array.isArray(forOthers));
         if (!active) break;
       }
     } finally {

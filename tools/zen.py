@@ -22,13 +22,20 @@ class Zen:
         self.proc = subprocess.Popen([BROWSER, "--headless", "--width", str(width), "--height", str(height),
                                       "--remote-debugging-port", str(port), "--profile", self.prof, "--no-remote"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(80):
-            try: self.s = socket.create_connection(("127.0.0.1", port)); break
-            except OSError: time.sleep(0.5)
         key = base64.b64encode(os.urandom(16)).decode()
-        self.s.sendall(f"GET /session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf: buf += self.s.recv(4096)
+        hello = f"GET /session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+        # while it starts, the browser refuses connections, or takes them and drops them
+        for _ in range(80):
+            buf = b""
+            try:
+                self.s = socket.create_connection(("127.0.0.1", port))
+                self.s.sendall(hello)
+                while b"\r\n\r\n" not in buf:
+                    got = self.s.recv(4096)
+                    if not got: raise ConnectionResetError
+                    buf += got
+                break
+            except OSError: time.sleep(0.5)
         assert b" 101 " in buf.split(b"\r\n")[0], buf[:200]
         self.rest = buf.split(b"\r\n\r\n", 1)[1]
         self.id = 0
@@ -36,7 +43,8 @@ class Zen:
         self.cmd("session.new", {"capabilities": {}})
         self.cmd("session.subscribe", {"events": ["log.entryAdded"]})
         self.ext = [self.cmd("webExtension.install", {"extensionData": {"type": "path", "path": e}})["extension"] for e in extensions]
-        self.ctx = self.cmd("browsingContext.getTree", {})["contexts"][0]["context"]
+        # a tab of its own: newer Firefox starts on a privileged page, which BiDi may not drive
+        self.ctx = self.cmd("browsingContext.create", {"type": "tab"})["context"]
         self.cmd("browsingContext.setViewport", {"context": self.ctx, "viewport": {"width": width, "height": height}})
 
     def _exact(self, n):

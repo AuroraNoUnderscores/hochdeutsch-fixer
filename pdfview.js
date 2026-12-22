@@ -151,6 +151,7 @@
         info = msg;
         if (msg.data) { bytes.chunks.push(msg.data); bytes.size = msg.data.byteLength; }
         bytes.done = msg.done;
+        if (msg.failed) { bytes.failed = true; ended(); return; }
         if (msg.done) resolveDone();
         if (viewerWaiting) startLoading();
         return;
@@ -160,22 +161,29 @@
         if (started) post({ pdfjsLoadAction: 'progressiveRead', loaded: msg.loaded, total: msg.total, chunk: cloneForPage(msg.chunk) });
         return;
       }
-      if (msg.type === 'done') {
-        bytes.done = true;
-        resolveDone();
-        if (started) post({ pdfjsLoadAction: 'progressiveDone' });
-        for (const [b, e] of bytes.waiting.splice(0)) bytes.range(b, e);
-        return;
-      }
-      if (msg.type === 'error') {
-        bytes.failed = true;
-        if (started) post({ pdfjsLoadAction: 'progressiveDone' });
-      }
+      if (msg.type === 'error') bytes.failed = true;
+      if (msg.type === 'done' || msg.type === 'error') ended();
+    }
+
+    function ended() {
+      bytes.done = true;
+      resolveDone();
+      if (started) post({ pdfjsLoadAction: 'progressiveDone' });
+      else if (viewerWaiting) startLoading();
+      for (const [b, e] of bytes.waiting.splice(0)) bytes.range(b, e);
     }
 
     function startLoading() {
       if (started) return;
       if (!info) { viewerWaiting = true; return; }
+      // Of unknown length (compressed, sent in chunks, or read by the file
+      // helper): pdf.js needs the length to open a PDF before its end, so it
+      // gets this one whole.
+      if (!info.missing && !(info.length > 0) && !bytes.done) {
+        viewerWaiting = true;
+        post({ pdfjsLoadAction: 'progress', loaded: 0, total: 0 });   // a bar without a percentage
+        return;
+      }
       started = true;
       if (info.missing && location.protocol === 'moz-extension:') {
         // a PDF from this computer: only the reader (or the file helper) can
@@ -200,10 +208,11 @@
         }, () => post({ pdfjsLoadAction: 'supportsRangedLoading', length: 0, data: null, done: true }));
         return;
       }
-      const data = bytes.size ? cloneForPage(bytes.all()) : undefined;
+      // broken off before it opened: an error message, not blank pages
+      const data = bytes.size && !bytes.failed ? cloneForPage(bytes.all()) : null;
       post({
         pdfjsLoadAction: 'supportsRangedLoading', rangeEnabled: false, streamingEnabled: true,
-        pdfUrl: info.url, length: info.length ?? -1, data, done: bytes.done, filename: info.filename,
+        pdfUrl: info.url, length: info.length > 0 ? info.length : bytes.size, data, done: bytes.done, filename: info.filename,
       });
     }
 

@@ -6,7 +6,7 @@ Firefox build). Serves this folder itself; needs nothing but Python.
 
 The test PDFs are in dev/pdf/ (made by dev/pdf/make.py).
 """
-import functools, glob, http.server, json, os, sys, tempfile, threading, time
+import functools, glob, gzip, http.server, json, os, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +29,19 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store'); super().end_headers()
     def log_message(self, *a): pass
+    def do_GET(self):
+        # ?gzip, ?nolength: a PDF whose length the browser is not told
+        name, _, how = self.path.partition('?')
+        if how not in ('gzip', 'nolength'): return super().do_GET()
+        data = Path(self.translate_path(name)).read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/pdf')
+        if how == 'gzip':
+            data = gzip.compress(data)
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 def main():
@@ -64,6 +77,9 @@ def main():
             check(f'text layer reads "{word}"', word in text)
         check('no Swiss words left in the text layer', not any(w in text for w in ['Neulenker', 'Trottoir', 'Offerte', 'Velo ']))
         check('no errors in the viewer', not [l for l in z.logs() if 'rror' in (l or '')])
+        for how in ['gzip', 'nolength']:
+            z.nav(base + 'swiss-arial.pdf?' + how); z.wait(READY, 20); time.sleep(2)
+            check(f'opens without a known length ({how})', 'Fahranfänger' in z.js(TEXT))
         # LaTeX's old encoding draws "ü" as "¨" over "u": read as written, converted, nothing in the way
         z.nav(base + 'latex.pdf'); z.wait(READY, 40); time.sleep(4)
         text = z.js(TEXT)
@@ -82,8 +98,10 @@ def main():
             check(f'{f}: no Velo, Spital, Offerte left', not any(w in text for w in ['Velo', 'Spital', 'Offerte', 'Trottoir']), text[:200])
 
         # 3. Find: every page searchable, converted, and a match carries over when pdf.js draws its page.
-        z.nav(base + 'long.pdf'); z.wait(READY, 40); time.sleep(6)
-        pages = z.js("String([...document.querySelectorAll('.page')].filter(p => p.querySelector('.textLayer')?.textContent).length)")
+        z.nav(base + 'long.pdf'); z.wait(READY, 40)
+        PAGES = "String([...document.querySelectorAll('.page')].filter(p => p.querySelector('.textLayer')?.textContent).length)"
+        z.wait(f"{PAGES} === '30' ? 'ok' : ''", 40); time.sleep(1)
+        pages = z.js(PAGES)
         check('all 30 pages searchable', pages == '30', pages)
         check('finds converted words on a page not yet drawn', z.js("String(window.find('Fahrrad25', false, false, true))") == 'true')
         check('the Swiss original is not found', z.js("String(window.find('Velo25', false, false, true))") == 'false')

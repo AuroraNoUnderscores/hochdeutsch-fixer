@@ -1828,6 +1828,54 @@
     return moved;
   }
 
+  // The model reads ss/ß jobs of up to PACK_MAX characters in one pass, so the
+  // jobs of many paragraphs go to it together: the same text only once, the
+  // rest packed first-fit, longest first. The packed eszett jobs come first,
+  // the other jobs after them, unchanged. unpack says, for each packed job,
+  // which of the jobs given its answer is for (unpackPicks).
+  const PACK_MAX = 900;
+  function packJobs(jobs) {
+    const unique = new Map(), others = [];   // signature -> { job, at: [index in jobs] }
+    jobs.forEach((job, n) => {
+      if (job.type !== 'eszett') { others.push(n); return; }
+      const sig = JSON.stringify([job.text, job.offsets, job.spans]);
+      if (!unique.has(sig)) unique.set(sig, { job, at: [] });
+      unique.get(sig).at.push(n);
+    });
+    const bins = [];
+    for (const { job, at } of [...unique.values()].sort((a, b) => b.job.text.length - a.job.text.length)) {
+      let bin = bins.find(b => b.text.length + 2 + job.text.length <= PACK_MAX);
+      if (!bin) bins.push(bin = { type: 'eszett', text: '', offsets: [], spans: [], members: [] });
+      if (bin.text) bin.text += '\n\n';
+      const base = bin.text.length, spans = job.spans || [];
+      bin.text += job.text;
+      const member = { at, off: bin.offsets.length, offLen: job.offsets.length, span: bin.spans.length, spanLen: spans.length };
+      for (const o of job.offsets) bin.offsets.push(o + base);
+      for (const [a, b] of spans) bin.spans.push([a + base, b + base]);
+      bin.members.push(member);
+    }
+    return {
+      packed: [...bins.map(({ members, ...job }) => job), ...others.map(n => jobs[n])],
+      unpack: [...bins.map(b => b.members), ...others],
+      eszett: bins.length,
+    };
+  }
+
+  // The answers to packed jobs, put into out where the jobs given were
+  function unpackPicks(picks, unpack, out) {
+    unpack.forEach((to, k) => {
+      const pick = picks[k];
+      if (typeof to === 'number') { out[to] = pick; return; }
+      if (!pick) return;
+      const { ss, names } = Array.isArray(pick) ? { ss: pick } : pick;   // an array: model without names
+      for (const m of to) for (const n of m.at) out[n] = {
+        ss: Array.isArray(ss) ? ss.slice(m.off, m.off + m.offLen) : null,
+        names: Array.isArray(names) ? names.slice(m.span, m.span + m.spanLen) : null,
+      };
+    });
+    return out;
+  }
+
   // Capitals as the model knows them. Written all in capitals ("GYROS VOM
   // POULET" on a menu), every word looks like a name or an abbreviation to it:
   // "POULET" is a place to it at 0.87, "Gyros Vom Poulet" at 0.00. So such words
@@ -1965,7 +2013,7 @@
   const api = {
     convert, rejection, candidates, renderPieces, choicesOf, explain, resolve, countChoices,
     isMeta, germanSpelling, swissSigns, isSwiss, segment, language, matchCase,
-    TOKEN, splitAt, tokenDiff,
+    TOKEN, splitAt, tokenDiff, packJobs, unpackPicks,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.HD_ENGINE = api;

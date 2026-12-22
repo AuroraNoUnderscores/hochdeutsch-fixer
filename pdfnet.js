@@ -8,8 +8,61 @@ const EXT = browser.runtime.getURL('');
 // Marks the viewer pages this extension served, so a site cannot pass its own
 // page off as one (pdfview.js does nothing until the background confirms it).
 const TOKEN = crypto.randomUUID();
-const loads = [];   // { url, tabId, frameId, filename, length, chunks, size, done, ports }, newest last
 let template = null;
+
+// ---------- the PDFs being shown: their bytes, and the viewers reading them ----------
+const loads = [];   // newest last
+const KEEP = 20;    // of those no viewer is reading; one being read always stays
+
+// length: undefined until it is known (a compressed transfer, the file helper)
+const newLoad = (url, tabId, frameId, filename, length) =>
+  ({ url, tabId, frameId, filename, length, chunks: [], size: 0, done: false, failed: false, ports: new Set() });
+
+function keepLoad(load) {
+  loads.push(load);
+  const idle = loads.filter(l => !l.ports.size);
+  for (const l of idle.slice(0, Math.max(0, idle.length - KEEP))) dropLoad(l);
+}
+
+function dropLoad(load) {
+  const n = loads.indexOf(load);
+  if (n >= 0) loads.splice(n, 1);
+}
+
+// The newest load of the sender's address, in its tab and frame when the
+// browser says which. An <embed>'s or <object>'s request carries the frame of
+// the page around it (it has none of its own yet), so there the tab must do.
+function loadFor(sender) {
+  const tab = sender.tab?.id, frame = sender.frameId ?? 0;
+  return loads.findLast(l => l.url === sender.url && (tab == null || l.tabId < 0 || (l.tabId === tab && (l.embedded || l.frameId === frame))));
+}
+
+const tell = (load, message) => { for (const port of load.ports) port.postMessage(message); };
+
+function addChunk(load, chunk) {
+  load.chunks.push(chunk);
+  load.size += chunk.byteLength;
+  tell(load, { type: 'chunk', chunk, loaded: load.size, total: load.length });
+}
+
+function endLoad(load) {
+  load.done = true;
+  tell(load, { type: 'done' });
+}
+
+function failLoad(load, error) {
+  load.failed = true;
+  tell(load, { type: 'error', error });
+}
+
+function joined(load) {
+  if (load.chunks.length === 1) return load.chunks[0];
+  const all = new Uint8Array(load.size);
+  let at = 0;
+  for (const c of load.chunks) { all.set(c, at); at += c.byteLength; }
+  load.chunks = [all];
+  return all;
+}
 
 const PLATFORM = browser.runtime.getPlatformInfo().then(p => (p.os === 'win' ? 'windows' : p.os === 'mac' ? 'macos' : 'linux'));
 
@@ -91,36 +144,23 @@ function onHeaders(d) {
   const disposition = header(d.responseHeaders, 'content-disposition')?.value;
   const lengthHeader = header(d.responseHeaders, 'content-length')?.value;
   const encoded = header(d.responseHeaders, 'content-encoding')?.value;
-  const load = {
-    url: d.url, tabId: d.tabId, frameId: d.frameId,
-    filename: filenameOf(disposition),
-    // a compressed transfer has no useful length for the progress bar
-    length: lengthHeader && (!encoded || encoded === 'identity') ? +lengthHeader : undefined,
-    chunks: [], size: 0, done: false, failed: false, ports: new Set(),
-  };
-  loads.push(load);
-  if (loads.length > 20) loads.splice(0, loads.length - 20).forEach(l => l.ports.size || (l.chunks = []));
+  // a compressed transfer's length is not the PDF's
+  const length = lengthHeader && (!encoded || encoded === 'identity') ? +lengthHeader : undefined;
+  const load = newLoad(d.url, d.tabId, d.frameId, filenameOf(disposition), length);
+  load.embedded = d.type === 'object';
+  keepLoad(load);
   const filter = browser.webRequest.filterResponseData(d.requestId);
   const html = viewerHtml().then(t => new TextEncoder().encode(t));
   // the viewer goes first; the PDF's bytes are only collected, never written
   let written = null;
   filter.onstart = () => { written = html.then(h => filter.write(h)); };
-  filter.ondata = e => {
-    const chunk = new Uint8Array(e.data);
-    load.chunks.push(chunk);
-    load.size += chunk.byteLength;
-    for (const port of load.ports) port.postMessage({ type: 'chunk', chunk, loaded: load.size, total: load.length });
-  };
+  filter.ondata = e => addChunk(load, new Uint8Array(e.data));
   filter.onstop = async () => {
-    load.done = true;
     await written;
     filter.close();
-    for (const port of load.ports) port.postMessage({ type: 'done' });
+    endLoad(load);
   };
-  filter.onerror = () => {
-    load.failed = true;
-    for (const port of load.ports) port.postMessage({ type: 'error', error: filter.error });
-  };
+  filter.onerror = () => failLoad(load, filter.error);
   // The viewer is HTML; and the PDF's own headers must not stop it from running:
   // a Content-Security-Policy for the PDF, or an attachment disposition (the
   // browser shows those PDFs inline too). The bytes are still the PDF.
@@ -139,43 +179,26 @@ browser.webRequest.onHeadersReceived.addListener(
   ['blocking', 'responseHeaders'],
 );
 
-function joined(load) {
-  const all = new Uint8Array(load.size);
-  let at = 0;
-  for (const c of load.chunks) { all.set(c, at); at += c.byteLength; }
-  load.chunks = [all];
-  return all;
-}
-
 // The viewer page's content script (pdfview.js) collects the bytes here.
 browser.runtime.onConnect.addListener(port => {
   if (port.name !== 'hdfx-pdf') return;
-  // the newest load of this address, in this tab and frame when the browser says which
-  const url = port.sender.url, tab = port.sender.tab?.id, frame = port.sender.frameId ?? 0;
-  const load = [...loads].reverse().find(l => l.url === url && (tab == null || l.tabId < 0 || (l.tabId === tab && l.frameId === frame)));
+  const load = loadFor(port.sender);
   if (!load) { port.postMessage({ type: 'missing' }); port.disconnect(); return; }
   load.ports.add(port);
   port.postMessage({
     type: 'start', url: load.url, filename: load.filename, length: load.length,
     data: load.size ? joined(load) : null, done: load.done, failed: load.failed,
   });
-  port.onMessage.addListener(msg => {
-    if (msg.type === 'range') {
-      const all = joined(load);
-      if (msg.end <= all.byteLength) port.postMessage({ type: 'range', begin: msg.begin, chunk: all.slice(msg.begin, msg.end) });
-    }
-  });
   port.onDisconnect.addListener(() => {
     load.ports.delete(port);
     // keep the bytes while the same document may still ask (a reload of the frame reconnects)
-    setTimeout(() => { if (!load.ports.size) { const n = loads.indexOf(load); if (n >= 0) loads.splice(n, 1); } }, 30000);
+    setTimeout(() => { if (!load.ports.size) dropLoad(load); }, 30000);
   });
 });
 
 browser.tabs.onRemoved.addListener(tabId => {
-  for (let n = loads.length - 1; n >= 0; n--) {
-    if (loads[n].tabId === tabId) { loads[n].abort?.(); loads.splice(n, 1); }
-  }
+  shown.delete(tabId);
+  for (const l of loads.filter(l => l.tabId === tabId)) { l.abort?.(); dropLoad(l); }
 });
 
 // ---------- PDFs on this computer ----------
@@ -200,7 +223,6 @@ browser.tabs.onUpdated.addListener((tabId, info) => {
   u.hash = '';
   browser.tabs.update(tabId, { url: `${LOCAL}?file=${encodeURIComponent(u.href)}${hash}` }).catch(() => shown.delete(tabId));
 });
-browser.tabs.onRemoved.addListener(tabId => shown.delete(tabId));
 
 // The viewer page for a PDF from this computer: the same viewer, and the
 // scripts that are content scripts on any other page (an extension page gets none).
@@ -219,13 +241,13 @@ async function localViewerHtml() {
 export async function local({ data, name }, sender) {
   const url = sender.url, tabId = sender.tab?.id ?? -1, frameId = sender.frameId ?? 0;
   if (!url?.startsWith(LOCAL)) return null;
-  let load = [...loads].reverse().find(l => l.url === url && l.tabId === tabId);
+  let load = loads.findLast(l => l.url === url && l.tabId === tabId);
   if (data) {
     const bytes = new Uint8Array(data);
-    load = { url, tabId, frameId, filename: String(name || 'document.pdf'), length: bytes.byteLength,
-      chunks: [bytes], size: bytes.byteLength, done: true, failed: false, ports: new Set() };
-    loads.push(load);
-    if (loads.length > 20) loads.splice(0, loads.length - 20).forEach(l => l.ports.size || (l.chunks = []));
+    load = newLoad(url, tabId, frameId, String(name || 'document.pdf'), bytes.byteLength);
+    addChunk(load, bytes);
+    endLoad(load);
+    keepLoad(load);
   }
   if (!load || !load.done || !load.size) return null;
   return localViewerHtml();
@@ -304,10 +326,7 @@ function startNativeLoad(path, url, tabId, frameId, filename) {
   };
   return new Promise((resolve, reject) => {
     const port = browser.runtime.connectNative(HELPER);
-    const load = {
-      url, tabId, frameId, filename,
-      length: undefined, chunks: [], size: 0, done: false, failed: false, ports: new Set(),
-    };
+    const load = newLoad(url, tabId, frameId, filename);
     let started = false;
     let timer = null;
     const stop = () => { clearTimeout(timer); finish(); };
@@ -315,8 +334,7 @@ function startNativeLoad(path, url, tabId, frameId, filename) {
       stop();
       if (!started) { started = true; reject(err); return; }
       if (load.done || load.failed) return;
-      load.failed = true;
-      for (const p of load.ports) p.postMessage({ type: 'error', error: String(err?.message || err) });
+      failLoad(load, String(err?.message || err));
     };
     load.abort = () => {
       port.disconnect();
@@ -325,8 +343,7 @@ function startNativeLoad(path, url, tabId, frameId, filename) {
     const begin = () => {
       if (started) return;
       started = true;
-      loads.push(load);
-      if (loads.length > 20) loads.splice(0, loads.length - 20).forEach(l => l.ports.size || (l.chunks = []));
+      keepLoad(load);
       resolve(load);
     };
     const resetTimer = () => {
@@ -340,14 +357,8 @@ function startNativeLoad(path, url, tabId, frameId, filename) {
     port.onMessage.addListener(m => {
       if (typeof m?.chunk === 'string') {
         resetTimer();
-        const chunk = decodeBase64(m.chunk);
-        load.chunks.push(chunk);
-        load.size += chunk.byteLength;
-        if (!started) {
-          begin();
-        } else {
-          for (const p of load.ports) p.postMessage({ type: 'chunk', chunk, loaded: load.size, total: load.length });
-        }
+        addChunk(load, decodeBase64(m.chunk));
+        begin();
         return;
       }
       port.disconnect();
@@ -357,13 +368,9 @@ function startNativeLoad(path, url, tabId, frameId, filename) {
         return fail(new Error(`the helper sent ${load.size} of ${m.size} bytes`));
       }
       load.length = load.size;
-      load.done = true;
+      endLoad(load);
       stop();
-      if (!started) {
-        begin();
-      } else {
-        for (const p of load.ports) p.postMessage({ type: 'done' });
-      }
+      begin();
     });
     port.onDisconnect.addListener(p => {
       if (load.done || load.failed) return;
@@ -376,9 +383,7 @@ function startNativeLoad(path, url, tabId, frameId, filename) {
 
 // Is this the viewer page served for a PDF at this address, in this tab and frame?
 export function verify(token, sender) {
-  if (token !== TOKEN) return false;
-  const tab = sender.tab?.id, frame = sender.frameId ?? 0;
-  return loads.some(l => l.url === sender.url && (tab == null || l.tabId < 0 || (l.tabId === tab && l.frameId === frame)));
+  return token === TOKEN && !!loadFor(sender);
 }
 
 // "Save" in the viewer: the PDF as the viewer has it (with any annotations the
