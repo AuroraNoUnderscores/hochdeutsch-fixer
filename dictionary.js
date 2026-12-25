@@ -514,19 +514,18 @@ globalThis.HD_DICT = {
     'zuhanden>zu Händen', 'vorbehältlich>vorbehaltlich', 'raschmöglichst>schnellstmöglich',
     'dannzumal>dann', 'portionenweise>portionsweise', 'Konti>Konten',
     'Velofahrende,Velofahrenden>Radfahrende,Radfahrenden',
-    'präsidiert,präsidieren,präsidierte,präsidierten,präsidiere>leitet,leiten,leitete,leiteten,leite',
+    
     'entlöhnt,entlöhnen,entlöhnte,entlöhnten>entlohnt,entlohnen,entlohnte,entlohnten',
     'gespiesen>gespeist', 'angetönt>angedeutet',
     'ausgeschafft,auszuschaffen>abgeschoben,abzuschieben',
     'aufgleisen,aufzugleisen>auf den Weg bringen,auf den Weg zu bringen',
     'wunderfitzig*>neugierig*',
     'pflotschnass*>klitschnass*',
-    'währenddem>währenddessen',
+    'währenddem>während',
     'töffahren,töfffahren>Motorrad fahren',
     'velotauglich*>fahrradtauglich*',
     'velofreundlich*>fahrradfreundlich*',
     'spitalreif*>krankenhausreif*',
-    'sistieren,sistiert>aussetzen,ausgesetzt',
   ],
 
   // Words that mean something else after a form of "sein": "Es pressiert" is
@@ -540,7 +539,6 @@ globalThis.HD_DICT = {
     'in nützlicher Frist>rechtzeitig',
     'auf Zusehen hin>bis auf Weiteres',
     'im Vornherein,zum Vornherein>von vornherein',
-    'auf Platz>vor Ort',
     'am Laufmeter>am laufenden Band',
     'wie angetönt>wie angedeutet',
     'Grüss Gott>Grüß Gott', 'Grüss dich>Grüß dich', 'Grüss euch>Grüß euch', 'Grüss Sie>Grüß Sie',
@@ -565,7 +563,7 @@ globalThis.HD_DICT = {
     ['billett', 'Fahrkarten'], ['pneu', 'Reifen', '^pneum'], ['coiffeur', 'Friseur'],
     ['trottoir', 'Bürgersteig'], ['camion', 'Lastwagen'], ['kehricht', 'Müll'],
     ['perron', 'Bahnsteig'], ['rüebli', 'Karotten'], ['crevetten', 'Garnelen'],
-    ['lichtsignal', 'Ampel'], ['abwart', 'Hausmeister'], ['matura', 'Abitur', '^maturand'],
+    ['lichtsignal', 'Ampel'], ['abwart', 'Hausmeister', '^abwarte(?:n|t)|^abwartend'], ['matura', 'Abitur', '^maturand'],
     ['maturitäts', 'Abitur'], ['primarschul', 'Grundschul'], ['schoggi', 'Schokoladen'],
     ['spital', 'Krankenhaus', '^spital(er|ern)$'],
     ['tram', 'Straßenbahn', '^tram(p|ad|in|on|ez|bahn|way)'], ['zügel', 'Umzugs', '^zügel(los|ung)|^zügel(test|tet|ten|st|te)$'],
@@ -573,7 +571,7 @@ globalThis.HD_DICT = {
     ['reservations', 'Reservierungs'], ['bewilligungs', 'Genehmigungs'], ['pikett', 'Bereitschafts'],
     ['primarlehr', 'Grundschullehr'], ['medienmitteilungs', 'Pressemitteilungs'],
     ['offerten', 'Angebots'], ['offert', 'Angebots', '^offerte'], ['annullations', 'Stornierungs'], ['töff', 'Motorrad'],
-    ['rinds', 'Rinder', '^rindsleder'], ['schweins', 'Schweine', '^schweins(?:leder|wal|ohr|galopp|blase|kopf|köpf|haxe|knöchel)'], ['zugs', 'Zug', '^zugs(?:t|e$)'], ['bestandes', 'Bestands'],
+    ['rinds', 'Rinder', '^rindsleder'], ['schweins', 'Schweine', '^schweins(?:leder|wal|ohr|galopp|blase|kopf|köpf|haxe|knöchel)'], ['zugs', 'Zug', '^zugs(?:t|e$|icher|ignal|ystem|pur|pindel|onder|anit)'], ['bestandes', 'Bestands'],
   ],
 
   ambiguous: [
@@ -632,10 +630,10 @@ globalThis.HD_DICT = {
   meta: {
     // Matched from the start of a word, so "Etymologie" and "etymologisch" count.
     // ("scharfes s" must end there, or "scharfes Sehen" on an optician's page counts.)
-    strong: 'rechtschreibung|schreibweise|orthografi|orthographi|eszett|scharfes s(?!\\p{L})|ss oder ß|ß oder ss|duden|grammatik|deutsch als fremdsprache|sprachblog|helvetism|sprachgebrauch|wortherkunft|etymologi',
+    strong: 'rechtschreibung|orthografi|orthographi|eszett|scharfes s(?!\\p{L})|ss oder ß|ß oder ss|duden|grammatik|deutsch als fremdsprache|sprachblog|helvetism|sprachgebrauch|wortherkunft|etymologi',
     // Whole words only, and unmistakably about language: one flags its sentence.
     // (As plain substrings "Silbe" fired on "Silbernes".)
-    sentence: 'das wort|die wörter|dem wort|der begriff|den begriff|dem begriff|mehrzahl|mehrzahlform|einzahl|plural|pluralform|singular|buchstaben?|silben?|aussprache|schreibt man|sagt man|nennt man|gleich lautende?n?|doppeldeutig(?:e|en|er|keit)?|gesprochenen? sprache',
+    sentence: 'schreibweisen?|das wort|die wörter|dem wort|der begriff|den begriff|dem begriff|mehrzahl|mehrzahlform|einzahl|plural|pluralform|singular|buchstaben?|silben?|aussprache|schreibt man|sagt man|nennt man|gleich lautende?n?|doppeldeutig(?:e|en|er|keit)?|gesprochenen? sprache',
     // Whole words, but common in ordinary prose ("die lokale Bedeutung", "im
     // Bericht heißt es"): they only count towards flagging a whole page or block.
     weak: 'bedeutet|bedeutung|bedeutungen|ausdruck|übersetzt|wörtlich|heisst es|heißt es|dialekt|dialekte|mundart|hochdeutsch|hochdeutschen|standarddeutsch',

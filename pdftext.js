@@ -130,8 +130,12 @@ globalThis.HD_PDFTEXT = (() => {
       });
       if (li < para.length - 1) {
         const next = para[li + 1].map(i => items[i].str).join('');
-        const m = /(\p{L})-\s*$/u.exec(text);
-        if (m && /^\s*\p{Ll}/u.test(next) && !SUSPENDED.test(next)) {
+        const m = /(\p{L})[-\u00ad\u2010]\s*$/u.exec(text);
+        if (m && /[\u00ad\u2010]\s*$/.test(text) && !/^\s*\p{Ll}/u.test(next)) {
+          joins.push(text.length);
+        } else if (/[\p{L}\d][-\u2010]$/u.test(text) && !SUSPENDED.test(next) && /^[\p{Lu}\d]/u.test(next) || /\d-$/.test(text) && /^\p{Ll}/u.test(next) && !SUSPENDED.test(next) || /\S\/$/.test(text) || /\d–$/.test(text) && /^\d/.test(next)) {
+          joins.push(text.length);             // the word goes on, with its hyphen, dash or slash
+        } else if (m && /^\s*\p{Ll}/u.test(next) && !SUSPENDED.test(next)) {
           // drop the hyphen (and spaces after it) from the text; the item keeps it
           const cut = text.length - m[0].length + 1;
           text = text.slice(0, cut);
@@ -259,7 +263,9 @@ globalThis.HD_PDFTEXT = (() => {
           parts.forEach((part, k) => {
             for (let c = s; c < e; c++) if (from[c]?.[0] === part.i) at++;
             const cut = k === parts.length - 1 ? newWords[n].length : Math.max(prev, splitAt(w[0], newWords[n], at));
-            out.push({ ...part, t: newWords[n].slice(prev, cut), info });
+            // (nothing of the new word on this line: its hyphen goes too)
+            const end = cut === prev && k < parts.length - 1 && /^[-\u00ad\u2010]\s*$/.test(items[part.i].str.slice(part.e)) ? items[part.i].str.length : part.e;
+            out.push({ ...part, e: end, t: newWords[n].slice(prev, cut), info });
             prev = cut;
           });
         });
@@ -302,7 +308,10 @@ globalThis.HD_PDFTEXT = (() => {
       while (last > a && !items[last].str.trim()) last--;
       return { x0: items[a].t[4], x1: items[last].t[4] + items[last].w };
     });
-    return x0 => Math.max(x0, ...spans.filter(s => Math.abs(s.x0 - x0) < 30 || (x0 > s.x0 && x0 < s.x0 + 60)).map(s => s.x1));
+    const column = x0 => Math.max(x0, ...spans.filter(s => Math.abs(s.x0 - x0) < 30 || (x0 > s.x0 && x0 < s.x0 + 60)).map(s => s.x1));
+    // how many of the page's lines end at x1: a justified column's edge is shared
+    column.sharing = x1 => spans.filter(s => Math.abs(s.x1 - x1) < 1).length;
+    return column;
   }
 
   // For a word changed in place: the line it is on, and how far that line
@@ -353,6 +362,7 @@ globalThis.HD_PDFTEXT = (() => {
   function canReflowParagraph(items, lines, spaced) {
     if (spaced || !lines.length) return false;             // letter-spaced: its words keep their places
     const its = lines.flat().map(i => items[i]);
+    if (its.some(it => Math.abs(it.t[1] || 0) > Math.abs(it.t[0]) * 0.01)) return false;   // turned text: its lines do not run along x
     if (new Set(its.map(it => it.f)).size !== 1) return false;                 // bold, italic or math fonts inside
     const sizes = its.map(itemFontSize);
     if (Math.max(...sizes) > Math.min(...sizes) * 1.05) return false;          // a footnote mark, small print inside
@@ -409,7 +419,8 @@ globalThis.HD_PDFTEXT = (() => {
     });
   }
 
-  const pieceStr = (piece, words) => words[piece.n].slice(piece.a, piece.b) + (piece.hy ? '-' : '');
+  const BREAK = /[-\u2010\/–]$/;
+  const pieceStr = (piece, words) => words[piece.n].slice(piece.a, piece.b) + (piece.hy && !BREAK.test(words[piece.n].slice(piece.a, piece.b)) ? '-' : '');
   const piecesText = (take, words) => take.map(p => pieceStr(p, words)).join(' ');
 
   function marksForLinePieces(take, words, changed) {
@@ -482,6 +493,8 @@ globalThis.HD_PDFTEXT = (() => {
     });
     const x0s = geo.slice(1).map(g => g.x0);
     if (x0s.length && Math.max(...x0s) - Math.min(...x0s) > 3) return null;   // centred or indented lines
+    const mids = geo.map(g => (g.x0 + g.x1) / 2);
+    if (geo.length > 1 && Math.abs(geo[0].x0 - geo[1].x0) > 3 && Math.max(...mids) - Math.min(...mids) < 3) return null;
 
     const family = items[lines[0][0]].ff;
     // how the document's font compares with the one measured here
@@ -489,8 +502,14 @@ globalThis.HD_PDFTEXT = (() => {
     if (!isFinite(fontScale) || fontScale <= 0) return null;
     const widthFn = str => measure(str, family) * fontScale;
     const spaceWidth = widthFn(' ');
-    const rightEdge = Math.max(...geo.map(g => g.x1));
-    const justified = geo.length > 1 && geo.slice(0, -1).every(g => rightEdge - g.x1 < 2);
+    // where most lines end; a line may stick out (LaTeX's overfull lines)
+    const ends = geo.slice(0, -1).map(g => g.x1);
+    const near = x => ends.filter(e => Math.abs(e - x) < 2).length;
+    const usual = ends.reduce((a, b) => (near(b) > near(a) ? b : a), ends[0]);
+    const justified = geo.length > 1 && ends.every(e => usual - e < 2) && geo[geo.length - 1].x1 < usual + 2
+      && near(usual) * 2 > ends.length && (geo.length > 2 || column.sharing(usual) >= 3);
+    const rightEdge = justified ? usual : Math.max(...geo.map(g => g.x1));
+    if (justified) for (const g of geo) g.x1 = Math.min(g.x1, usual + 2);
 
     // The new text's words, and where each may break as the PDF broke it.
     const wordMatches = [...text.matchAll(/\S+/g)];
@@ -530,7 +549,7 @@ globalThis.HD_PDFTEXT = (() => {
           const fit = candSplits
             .filter(j => j > a)
             .sort((x, y) => y - x)
-            .find(j => used + gap + widthFn(words[wordIdx].slice(a, j) + '-') <= cap * 1.002);
+            .find(j => used + gap + widthFn(pieceStr({ n: wordIdx, a, b: j, hy: true }, words)) <= cap * 1.002);
           if (fit != null) {
             take.push({ n: wordIdx, a, b: fit, hy: true });
             charOff = fit;
@@ -547,6 +566,12 @@ globalThis.HD_PDFTEXT = (() => {
 
     const own = new Set(lines.flat());
     const size = itemFontSize(its[0]);
+    // text beside the paragraph (a table's next cell, another label) ends its column
+    const beside = Math.min(...items
+      .filter((it, i) => !own.has(i) && it.str.trim() && it.t[4] >= rightEdge - 1
+        && it.t[5] < geo[0].y + size && it.t[5] > geo[geo.length - 1].y - size)
+      .map(it => it.t[4] - size * 0.5));
+    const edgeOf = x0 => Math.max(rightEdge, Math.min(column(x0), beside));
     // Each line's start and end in the text as read before.
     const lineSpans = lines.map(l => {
       const mine = new Set(l);
@@ -578,12 +603,19 @@ globalThis.HD_PDFTEXT = (() => {
     for (let n = firstLine; n < geo.length; n++) {
       if (n > firstLine && lineSpans[n][0] >= 0 && diffs.every(d => d.e <= lineSpans[n][0] && d.s < lineSpans[n][0])) {
         const at = mapOffsetToNewText(lineSpans[n][0], diffs);
-        if (wordIdx >= words.length || at === startOf[wordIdx] + charOff) { stopped = true; break; }
+        if (wordIdx < words.length && at === startOf[wordIdx] + charOff) { stopped = true; break; }
       }
       const g = geo[n], isLast = n === geo.length - 1;
-      const edge = geo.length === 1 && open ? Math.max(column(g.x0), open(g, own, size)) : column(g.x0);
+      const edge = geo.length === 1 && open ? Math.max(column(g.x0), open(g, own, size)) : edgeOf(g.x0);
       const cap = justified && !isLast ? g.x1 - g.x0 : edge - g.x0;
       out.push({ line: n, take: fillLine(cap, false), justify: justified && !isLast, width: g.x1 - g.x0, cap });
+    }
+
+    // The words ran out before the lines: the last line with words ends the
+    // paragraph, so it is not justified; those after it are empty.
+    if (!stopped && wordIdx >= words.length) {
+      const end = out.findLast(o => o.take.length);
+      if (end) { end.justify = false; end.cap = Math.max(end.cap, end.width); }
     }
 
     // Words left over: the paragraph needs more lines. They go below it if
@@ -597,7 +629,7 @@ globalThis.HD_PDFTEXT = (() => {
         ...words.slice(wordIdx + 1).map((_, k) => ({ n: wordIdx + 1 + k, a: 0, b: words[wordIdx + 1 + k].length })),
       ];
       const leading = geo.length > 1 ? Math.abs(geo[0].y - geo[geo.length - 1].y) / (geo.length - 1) : size * 1.2;
-      const cap = column(lastGeo.x0) - lastGeo.x0;
+      const cap = edgeOf(lastGeo.x0) - lastGeo.x0;
       const spaceBelowIsFree = lineCount => !items.some((it, i) =>
         !own.has(i) && it.str.trim() &&
         it.t[5] < lastGeo.y - 0.5 && it.t[5] > lastGeo.y - leading * (lineCount + 0.6) &&
@@ -641,7 +673,7 @@ globalThis.HD_PDFTEXT = (() => {
       // the line as read before (accents composed, as its paragraph was read; a
       // word broken at its end with its hyphen)
       const [a, b] = lineSpans[line];
-      const orig = a < 0 ? '' : was.slice(a, b).replace(/\s+/g, ' ').trim() + (joins.includes(b) ? '-' : '');
+      const orig = a < 0 ? '' : was.slice(a, b).replace(/\s+/g, ' ').trim() + (joins.includes(b) && !BREAK.test(was.slice(a, b)) ? '-' : '');
       const extra = n === out.length - 1 && more.length ? more : null;
       if (orig === newLineText && !extra) return;     // this line reads as before
 
@@ -741,17 +773,20 @@ globalThis.HD_PDFTEXT = (() => {
     for (const para of paragraphs(items)) {
       const asm = assemble(items, para);
       if (!asm.text.trim() || !(docGerman || isGermanText(asm.text))) continue;
-      const r = E.convert(asm.text, { mode: settings.mode, context: pageText, german: german || E.germanSpelling(asm.text), swiss, rejects: settings.rejects });
+      const r = E.convert(asm.text, { mode: settings.mode, context: pageText, page: true, german: german || E.germanSpelling(asm.text), swiss, rejects: settings.rejects });
       jobs.push({ asm, r, text: r.text });
     }
     pageJobs.set(idx, jobs);
     const column = columns(items);
     const open = openRight(items, view);
     const room = lineRoom(items, column);
+    // "beziehungsweise" for "respektive" is long: where its line cannot take it,
+    // and cannot be set anew, the usual short form
+    const fitted = ed => ed.t === 'beziehungsweise' && (ed.room ?? 0) < itemFontSize(items[ed.i]) * 3 ? { ...ed, t: 'bzw.' } : ed;
     const editsNow = () => jobs.flatMap(j => {
       if (j.text === j.asm.text) return [];
       const diffs = describe(j);
-      return reflow(items, j.asm, j.text, diffs, column, open) || toItems(diffs, j.asm).map(ed => ({ ...ed, ...room.get(ed.i) }));
+      return reflow(items, j.asm, j.text, diffs, column, open) || toItems(diffs, j.asm).map(ed => fitted({ ...ed, ...room.get(ed.i) }));
     });
     const choices = settings.llm && jobs.some(j => j.r.pieces.some(p => typeof p === 'object'));
     let answered = false;

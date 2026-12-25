@@ -24,7 +24,7 @@ let rankSeq = 0;
 const tabEpoch = new Map();
 const bumpTab = id => { if (id != null) tabEpoch.set(id, (tabEpoch.get(id) || 0) + 1); };
 browser.tabs?.onRemoved?.addListener(id => { bumpTab(id); tabCounts.delete(id); });
-browser.tabs?.onUpdated?.addListener((id, info) => { if (info.status === 'loading') bumpTab(id); });
+browser.tabs?.onUpdated?.addListener((id, info) => { if (info.status === 'loading') { bumpTab(id); tabCounts.delete(id); } });
 
 const yieldTick = () => new Promise(r => setTimeout(r, 0));
 
@@ -152,7 +152,10 @@ async function rank(jobs, sender, { priority = 1, page = null } = {}) {
   // The general model downloads; if it cannot (offline, blocked), the bundled
   // eszett model still decides ss/ß and names, and the rules' defaults stand.
   let general = true;
-  if (jobs.some(j => j.type !== 'eszett')) await ensure().catch(() => { general = false; });
+  if (jobs.some(j => j.type !== 'eszett')) general = await Promise.race([
+    ensure().then(() => true, () => false),
+    new Promise(r => setTimeout(r, 3000, false)),   // a download that hangs: go on without it
+  ]);
   return new Promise(resolve => {
     rankQueue.push({ jobs, priority, page, tabId, epoch, seq: ++rankSeq, general, at: 0, picks: [], resolve });
     pumpRankQueue();
@@ -168,8 +171,8 @@ function noteCount(sender, msg) {
   const id = sender.tab?.id;
   if (id == null) return;
   let entry = tabCounts.get(id);
-  if (!entry || (msg.top && entry.href !== msg.href)) {
-    entry = { href: msg.top ? msg.href : entry?.href, frames: new Map() };
+  if (!entry) {
+    entry = { frames: new Map() };
     tabCounts.set(id, entry);
   }
   entry.frames.set(sender.frameId ?? 0, { count: msg.count, meta: msg.meta, changes: msg.changes || [], names: msg.names || [] });

@@ -402,6 +402,10 @@ function dropFindLayers() {
   bus.on('rotationchanging', () => { dropFindLayers(); queueAll(300); });
   // pdf.js may drop a far-away page's layer to save memory; then this page needs ours again
   new MutationObserver(muts => {
+    // pdf.js, idle for 30 s, empties every page it has not drawn (its cleanup): ours goes back
+    for (const m of muts) for (const n of m.removedNodes)
+      if (n.nodeType === 1 && n.classList.contains(FIND) && !n.isConnected && m.target.isConnected
+          && findLayers.get(+m.target.dataset?.pageNumber - 1) === n) m.target.append(n);
     for (const m of muts) for (const n of m.removedNodes)
       if (n.nodeType === 1 && n.classList.contains('textLayer') && !n.classList.contains(FIND)) {
         const page = m.target.closest?.('.page');

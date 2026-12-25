@@ -35,8 +35,10 @@
   const AUX_AFTER = /^\s+(?:werden|wird|wurde|wurden|worden|sein|ist|sind|war|waren|wäre|wären|gewesen|habe|hast|hat|haben|habt|hatte|hatten|hätte|hätten)(?![\p{L}])/iu;
   const VERB_END = /^(?:en|e|st|t|et|te|ten|ter|tes|tem|test|tet|end|ende|enden|ender|endes|endem)$/;
   const NEXT_IS_NOUN = /^\s+\p{Lu}/u;
-  const THOUSANDS = /(?<!\d)(\d{1,3}(?:['’]\d{3})+)(\.\d{1,2}(?!\d))?/g;
-  const PRICE = /((?:CHF|SFr\.|Fr\.|EUR|€)\s?)(\d+)\.(\d{2}|[–-]{1,2})(?![\d])|(?<![\d.,'’])(\d+)\.(\d{2}|[–-]{1,2})(?=\s?(?:CHF|SFr\.|Fr\.|Franken|EUR|Euro|€)(?![\p{L}]))/gu;
+  // on site, but not a rank: "auf Platz 3", "auf Platz eins"
+  const ON_SITE = /(?<!\p{L})auf Platz(?!\p{L}|\s+(?:\d|(?:eins|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf)(?!\p{L})|[IVX]+(?!\p{L})|und Sieg))/gu;
+  const THOUSANDS = /(?<!\d)(\d{1,3}(?:['’]\d{3})+)(\.\d+)?/g;
+  const PRICE = /((?:CHF|SFr\.|(?<!(?:Mo|Di|Mi|Do|Sa|So)\.?\s?(?:[-–\/]|bis|und|,)\s?)Fr\.(?!\s?\d{1,2}\.\d{2}(?:\.\s?\d|[-–]\d|(?:\s*(?:[-–\/]|bis|und)\s*\d{1,2}\.\d{2})*\s*(?:Uhr|h\b)))|EUR|€)\s?)(\d+)\.(\d{2}|[–-]{1,2})(?![\d])|(?<![\d.,'’])(\d+)\.(\d{2}|[–-]{1,2})(?=\s?(?:CHF|SFr\.|Fr\.(?!\s?\d)|Franken|EUR|Euro|€)(?![\p{L}]))/gu;
   const INTENSIFIERS = new Set('sehr ganz besonders ziemlich recht echt total extrem relativ so noch zu'.split(' '));
   const NON_ADJ = new Set('haben werden wollen können müssen sollen dürfen mögen lassen geben sehen gehen kommen oder aber immer wieder unter über hinter wegen gegen neben seine meine deine'.split(' '));
   // "Es regnet" is not about anything, so it keeps its "es".
@@ -89,11 +91,51 @@
     for (let m; (m = re.exec(joined));) { out.add(m[0].toLowerCase()); if (m[0] === '') re.lastIndex++; }
     return out;
   }
+  // A cue says that words are the subject only where its sentence mentions one
+  // this extension would change: "das Wort Massen", "sagt man Velo". Without one
+  // there is nothing to protect ("Der Begriff Isotop …"), and a word merely used
+  // is not mentioned ("Diese Grösse nennt man Enthalpie", "das heisst"). Mentioned
+  // is a word in quotes, one right after the cue or opening the sentence before it, or a noun without what a noun
+  // in use has before it: an article, a pronoun, an adjective.
+  const QUOTE_BEFORE = /[«»„“”"‚‘'›‹≪]$/, QUOTE_AFTER = /^[«»„“”"‚‘’'›‹≫]/;
+  const IN_USE = /(?:^|[^\p{L}])(?:der|die|das|des|dem|den|im|am|zur|zum|vom|beim|ins|ans|(?:k?ein|mein|dein|sein|ihr|unser|dies|jed|jen|welch|all|viel|einig|manch|solch|beid)(?:e|en|em|er|es|s)?|\p{Ll}{3,}(?:e|en|em|er|es))\s+$/u;
+  function mentions(sentence, cueStart, cueEnd) {
+    const t = tables('neutral');
+    for (const m of sentence.matchAll(/\p{L}+/gu)) {
+      const w = m[0], at = m.index;
+      if ((!/ss/i.test(w) || ssKeep.has(w.toLowerCase())) && !swissWord(t, w) && verb(t, w, '', '') === undefined) continue;
+      const before = sentence.slice(0, at), after = sentence.slice(at + w.length);
+      if (QUOTE_BEFORE.test(before) && QUOTE_AFTER.test(after)) return true;
+      const n = findNoun(t, w);
+      if (n && sentence.toLowerCase().includes(n.e.gLemma.toLowerCase())) return true;   // "Das Velo nennt man in Deutschland Fahrrad"
+      const noun = w[0] !== w[0].toLowerCase();
+      // "das Wort gross", but not "nennt man grosse Moleküle"
+      if (at >= cueEnd && /^[\s:]*$/.test(sentence.slice(cueEnd, at)) && (noun || !/^\s+\p{Lu}/u.test(after))) return true;
+      if (!before.trim() && at < cueStart && !sentence.slice(at + w.length, cueStart).trim()) return true;   // "Parkieren sagt man"
+      if (noun && !IN_USE.test(before.replace(/^\s*\p{Lu}/u, c => c.toLowerCase()))) return true;
+    }
+    return false;
+  }
+  function clearCues(text) {
+    const out = new Set();
+    if (!distinct(text, META_SENTENCE, AC_SENTENCE).size) return out;
+    let start = 0;
+    for (const end of [...[...text.matchAll(/[.!?]+(?:\s|$)|\n/g)].map(m => m.index + m[0].length), text.length]) {
+      const sentence = text.slice(start, end);
+      start = end;
+      for (const m of sentence.matchAll(META_SENTENCE)) if (mentions(sentence, m.index, m.index + m[0].length)) out.add(m[0].toLowerCase());
+    }
+    return out;
+  }
+
+  let lastContext = null, lastClear = null;    // one context serves many texts
   function isMetaJoined(context, text) {
     const strong = AC_STRONG ? AC_STRONG.distinctJoined(context, text).size : distinctJoined(context, text, META_STRONG).size;
-    const clear = AC_SENTENCE ? AC_SENTENCE.distinctJoined(context, text).size : distinctJoined(context, text, META_SENTENCE).size;
-    const weak = AC_WEAK ? AC_WEAK.distinctJoined(context, text).size : distinctJoined(context, text, META_WEAK).size;
-    return strong >= 1 || clear >= 2 || (clear >= 1 && weak >= 1);
+    if (strong >= 1) return true;
+    if (context !== lastContext) { lastClear = clearCues(context); lastContext = context; }
+    const clear = new Set([...lastClear, ...clearCues(text)]).size;
+    if (clear !== 1) return clear >= 2;
+    return (AC_WEAK ? AC_WEAK.distinctJoined(context, text).size : distinctJoined(context, text, META_WEAK).size) >= 1;
   }
 
   // Is this text talking about words rather than using them? A sentence needs one
@@ -104,7 +146,7 @@
   // ordinary .ch pages (news, shops, blogs), and "Duden" alone a law firm's page.
   function isMeta(text, level = 'block') {
     if (!text) return false;
-    const strong = distinct(text, META_STRONG, AC_STRONG).size, clear = distinct(text, META_SENTENCE, AC_SENTENCE).size;
+    const strong = distinct(text, META_STRONG, AC_STRONG).size, clear = clearCues(text).size;
     if (level === 'sentence') return strong + clear >= 1;
     const weak = distinct(text, META_WEAK, AC_WEAK).size;
     if (level === 'page') return clear >= 3 || (strong >= 1 && strong + clear + weak >= 2);
@@ -525,7 +567,7 @@
     if (entry.sWeak) forms.add(entry.sLemma + (entry.sLemma.endsWith('e') ? 'n' : 'en'));
     for (const plural of entry.sPl) {
       forms.add(plural);
-      if (!/[ns]$/.test(plural)) forms.add(plural + 'n');
+      if (!/[nsi]$/.test(plural)) forms.add(plural + 'n');
     }
     return [...forms].sort((a, b) => b.length - a.length);
   }
@@ -627,7 +669,9 @@
       // an earlier auxiliary only reaches a verb that closes a clause of its own
       // ("…, das rot ist, parkiert."), not one closing "weil er schlecht parkiert."
       const closes = /^\s*(?:[.,;:!?)"»“]|$)/.test(after) && !SUBORDINATE.test(clause);
-      return AUX_AFTER.test(after) || AUX.test(clause) || (closes && AUX.test(before)) ? part : plain;
+      // "parkiert sein Auto": the possessive, not the verb
+      const aux = AUX_AFTER.test(after) && !/^\s+sein\s+(?:\p{Ll}+\s+)?\p{Lu}/u.test(after);
+      return aux || AUX.test(clause) || (closes && AUX.test(before)) ? part : plain;
     }
   }
 
@@ -795,7 +839,10 @@
     };
   }
 
+  // An e-mail or web address is an address, not text.
+  const ADDRESS = /(?:https?:\/\/|www\.)[^\s<>"«»]+|[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+|(?<![\p{L}\p{N}.-])[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.(?:ch|de|at|li|com|org|net|info|swiss)(?![\p{L}\p{N}])/gu;
   function wordPass(t, text, tokens, { context, german }) {
+    const addresses = /[.@]\p{L}/u.test(text) ? [...text.matchAll(ADDRESS)].map(m => [m.index, m.index + m[0].length]) : [];
     const haystack = (context ? context + ' ' : '') + text;
     joinedOf = { joined: haystack, parts: context ? [context, text] : [text] };
     const spans = metaSentences(t, text, priorOf(t, context, text));
@@ -807,7 +854,7 @@
 
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
-      if (!tok.w || quoted(tokens, i) || foreign.has(i)) continue;
+      if (!tok.w || quoted(tokens, i) || foreign.has(i) || addresses.some(([a, b]) => tok.at >= a && tok.at < b)) continue;
       while (span < spans.length - 1 && tok.at >= spans[span].end) span++;
       if (spans[span]?.meta) continue; // this sentence is explaining a word, or English
 
@@ -1005,8 +1052,25 @@
     let det = null, detIdx = -1;
     const adjs = [], adjIdx = [];
     let k = head, adverbs = 0;
+    // "ein grosser, wichtiger Entscheid", "ein guter und wichtiger Entscheid": the
+    // adjective before the comma or "und" agrees too, given an article before it all
+    let single = null;
+    const listed = () => {
+      const at = /^,[ \u00a0]+$/.test(tokens[k - 1]?.s ?? '') ? k - 2
+        : isSpace(tokens[k - 1]) && /^(?:und|oder|aber)$/.test(tokens[k - 2]?.w ?? '') && isSpace(tokens[k - 3]) ? k - 4 : -1;
+      const s = at >= 0 && inPhrase(tokens[at]) ? tokens[at].s : '';
+      if (!s || isUpper(s[0]) || NON_ADJ.has(s) || M.parseDet(s) || M.splitAdj(s)?.end !== M.splitAdj(adjs[0]).end) return false;
+      single ??= adjs.length;
+      adjs.unshift(s);
+      adjIdx.unshift(at);
+      adverbs = 0;
+      k = at;
+      return true;
+    };
 
-    while (!isModifier && isSpace(tokens[k - 1]) && inPhrase(tokens[k - 2])) {
+    while (!isModifier) {
+      if (adjs.length && listed()) continue;
+      if (!isSpace(tokens[k - 1]) || !inPhrase(tokens[k - 2])) break;
       const prevTok = tokens[k - 2];
       const s = prevTok.s;
       const d = prevTok.piece ? null : M.parseDet(s);
@@ -1024,6 +1088,10 @@
       break;
     }
 
+    if (!det && single !== null) {
+      adjs.splice(0, adjs.length - single);
+      adjIdx.splice(0, adjIdx.length - single);
+    }
     if (!det && adjs.length) {
       const far = farDet(tokens, adjIdx[0], entry, adjs, nounInfo);
       if (far) { det = far.det; detIdx = far.at; }
@@ -1052,10 +1120,14 @@
   }
 
   function npPass(tokens, text, opts) {
+    const once = (e, prev) => {
+      const w = e.gWords[0]?.replace(/\+$/, '');
+      return w && prev && M.splitAdj(prev.toLowerCase())?.stem === w ? { ...e, gWords: e.gWords.slice(1) } : e;
+    };
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       if (!tok.noun || tok.skip) continue;
-      const { e } = tok.noun;
+      const e = tok.noun.e = once(tok.noun.e, isSpace(tokens[i - 1]) ? tokens[i - 2]?.w : null);
       // A topic cue settles a word German also uses; without one the general
       // model may keep the original. The model judges only how a sentence
       // sounds, and on hand-labelled .ch sentences its margins did not separate
@@ -1106,6 +1178,7 @@
         }
       }
 
+      if (!outs.length && !modifier && det && /en$/.test(tok.w) && /^(?:das|dem)$/.test(det.form) && !tok.noun.prefix) { tok.noun = null; continue; }
       if (!outs.length) {
         const fallback = fallbackNoun(e, tok.noun, tok.w);
         if (alsoGerman) nameable(tok, tok.piece = { options: [tok.w, fallback], pick: 1, conf: CONF.word });
@@ -1122,10 +1195,10 @@
         const targetPrep = e.inAuf && prep === 'in' ? 'auf' : prep;
         const joined = M.contract(targetPrep, o.det);
         if (joined && !M.contract(prep, det.form)) return joined;
-        return targetPrep + tokens[sep + 1].s + o.det;
+        return targetPrep + tokens[sep + 1].s + matchCase(tokens[detIdx].s, o.det);
       };
       const origLead = sep >= 0 ? tokens.slice(sep, detIdx + 1).map(tk => tk.s).join('').toLowerCase() : '';
-      const needSep = sep >= 0 && outs.some(o => formatLead(o) !== origLead);
+      const needSep = sep >= 0 && outs.some(o => formatLead(o).toLowerCase() !== origLead);
       const from = needSep ? sep : start;
 
       const renderOut = o => {
@@ -1185,11 +1258,12 @@
     let r = nounIdx + 2;
     if (tokens[r]?.w && M.PREP[tokens[r].s.toLowerCase()] && isSpace(tokens[r + 1])) r += 2;
     const tk = tokens[r];
-    if (!free(tk)) return;
+    const genitive = /^(?:dessen|deren)$/i.test(tk?.w ?? '') && !tk.skip;
+    if (!free(tk) && !genitive) return;
     const forms = [...new Set(M.relMap(tk.s, oldCell, newCell).map(f => matchCase(tk.s, f)))].filter(f => f !== tk.s);
     const nounNext = isSpace(tokens[r + 1]) && tokens[r + 2]?.w && isUpper(tokens[r + 2].w[0]) && !POLITE.has(tokens[r + 2].w);
     // a noun after it means "das" was an article; several forms: model picks the case
-    if (forms.length && !nounNext) attachDependentPronoun(tk, forms, dep);
+    if (forms.length && (genitive || !nounNext)) attachDependentPronoun(tk, forms, dep);
   }
 
   function rewriteAnaphoricPronouns(tokens, nounIdx, oldCell, newCell, dep) {
@@ -1725,7 +1799,9 @@
     const t = tables(opts.mode || 'hamburg');
     // Pages and blocks explaining words keep their examples ("sagt man Velo",
     // "in der Mehrzahl zu Massen"); rewriting those would say the opposite.
-    if (opts.meta || (opts.context ? isMetaJoined(opts.context, text) : isMeta(text)))
+    // A context that is a whole page (opts.page, a PDF's) is judged as one by the
+    // caller: "der Begriff" and "Bedeutung" far apart on it say nothing about this text.
+    if (opts.meta || (opts.context && !opts.page ? isMetaJoined(opts.context, text) : isMeta(text)))
       return { text, changes: 0, fixed: 0, pieces: [text] };
     const held = hold(text, opts.rejects, opts.host || null);
     if (held) {
@@ -1746,6 +1822,7 @@
     } else if (t.phraseRe) {
       text = text.replace(t.phraseRe, m => { changes++; return t.phraseMap.get(m); });
     }
+    text = text.replace(ON_SITE, m => { changes++; return m[0] === 'A' ? 'Vor Ort' : 'vor Ort'; });
     text = text.replace(THOUSANDS, (m, int, dec) => {
       changes++;
       return int.replace(/['’]/g, '.') + (dec ? ',' + dec.slice(1) : '');

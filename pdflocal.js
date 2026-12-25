@@ -81,6 +81,15 @@
     addEventListener('drop', e => { over(false)(e); take(e.dataTransfer.files[0]); });
   }
 
-  // opened again (a reload, other settings): the bytes may still be there
-  open(null).then(done => done || helper()).then(done => { if (!done) ask(); });
+  // Opened again: after a change of settings with the bytes still kept; on a
+  // reload the file is read anew (it may have changed), and only without the
+  // helper the kept bytes do. Switched off meanwhile: back to Firefox's viewer.
+  (async () => {
+    const kept = await browser.runtime.sendMessage({ type: 'pdf-local' }).catch(() => null);
+    if (kept?.off) { history.back(); return true; }
+    let same = false;
+    try { same = !!sessionStorage.getItem('hdfx-keep'); sessionStorage.removeItem('hdfx-keep'); } catch {}
+    if (same && await show(kept)) return true;
+    return (await helper()) || show(kept);
+  })().then(done => { if (!done) ask(); });
 })();

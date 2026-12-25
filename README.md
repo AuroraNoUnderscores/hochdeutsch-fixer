@@ -215,6 +215,12 @@ must keep its examples, and so must "in der Schweiz sagt man Velo". No model can
 catch this — both spellings read perfectly naturally — so it is detected instead,
 at three levels, each reverting anything already changed:
 
+A clear cue (das Wort, der Begriff, nennt man …) counts only where its sentence
+mentions a word that would be changed: in quotes, right beside the cue, or a
+noun without an article or adjective ("sagt man Velo"). A textbook's "Der Begriff
+Isotop …" or "Diese Grösse nennt man Enthalpie" has nothing to protect; counted
+as cues, they left whole pages of a physics script unconverted.
+
 - **Page**: a strong cue (Rechtschreibung, Eszett, Duden, Grammatik, Helvetismus …)
   with any other cue beside it, or three clear cues (das Wort, Mehrzahl, sagt man …),
   in the title and text switch the extension off for the page. The popup then
@@ -310,6 +316,7 @@ How, since no extension can reach the built-in viewer:
    The page stays open for that long, so the viewer is started from within it
    (`pdfstart.mjs`), and parts the first page needs from further on (most PDFs
    list their pages at the end) are asked of the server where it allows that.
+   A PDF the site sends as a download is left alone: it is saved, not opened.
    A page is drawn after at most 0.05 s of waiting for the model, and drawn
    again if the model changes it.
 3. **What the browser does for its viewer** (preferences, the PDF's bytes,

@@ -10,7 +10,8 @@ Then a few small, checked patches are applied (each must match exactly once):
 - viewer.mjs: resource://pdf.js/ URLs point into the extension instead;
 - viewer.css and the theme CSS: chrome:// imports point to copied files;
 - pdf.mjs: three hooks through which pdfpage.mjs rewrites the text that is
-  drawn, selected and searched (see HOOKS below).
+  drawn, selected and searched (see HOOKS below);
+- pdf.worker.mjs: soft hyphens stay in the text, as they are drawn.
 pdf.js is Apache-2.0 (licence header in pdfjs/web/viewer.html); the theme CSS
 and pdfFeaturesNotification.mjs are MPL-2.0.
 """
@@ -168,6 +169,9 @@ def main():
         patch(OUT / "web" / "viewer.mjs", old, 'globalThis.__hdfxBase + "' + old[len('"resource://pdf.js/'):])
     for old, new in HOOKS:
         patch(OUT / "build" / "pdf.mjs", old, new)
+    # drawn, a soft hyphen is a hyphen: left out of the text, its run would not match
+    patch(OUT / "build" / "pdf.worker.mjs", "if (category.isInvisibleFormatMark) {",
+          'if (category.isInvisibleFormatMark && glyph.unicode !== "\\u00ad") {')
     ver = re.search(r'"(\d+\.\d+\.\d+)"', (OUT / "build" / "pdf.mjs").read_text(encoding="utf-8")).group(1)
     app = re.search(r"^Version=(.+)$", (APP / "application.ini").read_text(), re.M).group(1)
     (OUT / "VERSION").write_text(f"pdf.js {ver} from {APP.name} {app}\n")

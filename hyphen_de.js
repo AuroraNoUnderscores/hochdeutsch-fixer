@@ -44,7 +44,7 @@
   const SUFFIXES = [
     'schaften', 'heiten', 'keiten', 'schaft', 'lichkeit', 'lich', 'heit', 'keit',
     'lein', 'chen', 'ling', 'ment', 'tion', 'sion', 'tät', 'bar', 'sam', 'los',
-    'voll', 'haft', 'frei', 'reich',
+    'voll', 'haft', 'frei', 'reich', 'halb',
   ];
 
   // ---------- Liang (1983) Pattern Trie ----------

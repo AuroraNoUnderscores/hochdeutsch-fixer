@@ -149,10 +149,10 @@
       // A part of the PDF the viewer needs now: most PDFs list their pages at
       // the end, so without it the first page waits for the whole download.
       range(begin, end) {
-        if (end <= this.size || this.done) { post({ pdfjsLoadAction: 'range', begin, chunk: this.slice(begin, end) }); return; }
+        if (end <= this.size || (this.done && !(this.failed && info?.ranges))) { post({ pdfjsLoadAction: 'range', begin, chunk: this.slice(begin, end) }); return; }
         const part = { begin, end };
         this.waiting.push(part);
-        if (info?.ranges && end - this.size > NEAR) fetchPart(part);
+        if (info?.ranges && (this.failed || end - this.size > NEAR)) fetchPart(part);
       },
       // parts asked for that the download has reached by now
       serve() {
@@ -171,13 +171,13 @@
         const r = await fetch(info.url, { credentials: 'include', cache: 'no-store', headers: { Range: `bytes=${part.begin}-${part.end - 1}` } });
         const same = r.status === 206 && r.headers.get('content-range')?.trim() === `bytes ${part.begin}-${part.end - 1}/${info.length}`
           && (!info.etag || r.headers.get('etag') === info.etag);
-        if (!same) { info.ranges = false; r.body?.cancel(); return; }
+        if (!same) { info.ranges = false; r.body?.cancel(); bytes.serve(); return; }
         const chunk = new Uint8Array(await r.arrayBuffer());
         const n = bytes.waiting.indexOf(part);
         if (n < 0 || chunk.byteLength !== part.end - part.begin) return;   // the download was faster
         bytes.waiting.splice(n, 1);
         post({ pdfjsLoadAction: 'range', begin: part.begin, chunk });
-      } catch { info.ranges = false; }
+      } catch { info.ranges = false; bytes.serve(); }
     }
 
     let resolveDone;
@@ -191,7 +191,7 @@
         info = msg;
         if (msg.data) { bytes.chunks.push(msg.data); bytes.size = msg.data.byteLength; }
         bytes.done = msg.done;
-        if (msg.failed) { bytes.failed = true; ended(); return; }
+        if (msg.failed) { bytes.failed = true; ended(); if (viewerWaiting) startLoading(); return; }
         if (msg.done) resolveDone();
         if (viewerWaiting) startLoading();
         return;
@@ -209,7 +209,7 @@
     function ended() {
       bytes.done = true;
       resolveDone();
-      if (started) post({ pdfjsLoadAction: 'progressiveDone' });
+      if (started) { if (!(bytes.failed && info.ranges)) post({ pdfjsLoadAction: 'progressiveDone' }); }
       else if (viewerWaiting) startLoading();
       bytes.serve();
     }
@@ -249,11 +249,12 @@
         }, () => post({ pdfjsLoadAction: 'supportsRangedLoading', length: 0, data: null, done: true }));
         return;
       }
-      // broken off before it opened: an error message, not blank pages
-      const data = bytes.size && !bytes.failed ? cloneForPage(bytes.all()) : null;
+      // broken off before it opened: the rest in parts, or else an error message, not blank pages
+      const again = bytes.failed && info.ranges;
+      const data = bytes.size && (!bytes.failed || again) ? cloneForPage(bytes.all()) : null;
       post({
         pdfjsLoadAction: 'supportsRangedLoading', rangeEnabled: false, streamingEnabled: true,
-        pdfUrl: info.url, length: info.length > 0 ? info.length : bytes.size, data, done: bytes.done, filename: info.filename,
+        pdfUrl: info.url, length: info.length > 0 && !(bytes.done && !again) ? info.length : bytes.size, data, done: bytes.done && !again, filename: info.filename,
       });
     }
 
@@ -275,6 +276,10 @@
     // browser's viewer or with the new settings.
     browser.storage.onChanged.addListener(async (ch, area) => {
       if (area !== 'local' || !['enabled', 'disabledSites', 'mode', 'llm', 'pdf', 'rejects'].some(k => k in ch)) return;
+      // another site switched off or on is no reason to reload this PDF
+      const off = l => (l || []).includes(location.hostname);
+      if (Object.keys(ch).every(k => k === 'disabledSites') && off(ch.disabledSites.oldValue) === off(ch.disabledSites.newValue)) return;
+      try { sessionStorage.setItem('hdfx-keep', '1'); } catch {}   // the same file, other settings (pdflocal.js)
       location.reload();
     });
   }

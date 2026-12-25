@@ -34,7 +34,8 @@ const text = edits => edits.filter(e => e.t).map(e => e.t).join(' ');
 {
   const edits = await convert([
     ['Wir danken allen für die vielen Hinweise mit dem Velo und für zahlreiche Korrektur-'],
-    ['und Verbesserungsvorschläge zu diesem Skript, das hier im Kanton gelesen wird.', 330],
+    ['und Verbesserungsvorschläge zu diesem Skript, das hier im Kanton gelesen wird.'],
+    ['Sie helfen allen.', 90],
   ]);
   const t = text(edits);
   check('a hyphen before "und" stays, with its space', /Korrektur- und Verbesserungsvorschläge/.test(t), t);
@@ -181,6 +182,19 @@ const text = edits => edits.filter(e => e.t).map(e => e.t).join(' ');
   check('reflow preserves LaTeX hyphenation on changed ss -> ß word ("aus-" / "schließlich")',
     hyphLines[0]?.endsWith('aus-') && hyphLines[1]?.startsWith('schließlich '),
     JSON.stringify(hyphLines));
+}
+
+// Words about words ("der Begriff", "Bedeutung") in separate paragraphs of a page
+// do not switch off the others; together in one paragraph they still do.
+{
+  const page = paras => new Promise(resolve => {
+    const items = paras.map((str, n) => ({ str, eol: true, t: [12, 0, 0, 12, 50, 700 - 60 * n], w: 400, h: 12, f: 'f1', ff: 'serif' }));
+    T.convertPage({ page: 23 + paras.length, items, view: [0, 0, 600, 800] }, ({ edits }) => resolve(text(edits)), () => {});
+  });
+  const apart = await page(['Hier wird der Begriff Isotop eingeführt.', 'Die Kernladung ist von grosser Bedeutung.', 'Schliesslich sind das Isobare, das heisst Nuklide.']);
+  check('a page naming a term is converted', /[Ss]chließlich/.test(apart) && apart.includes('heißt') && apart.includes('großer'), apart);
+  const about = await page(['Hier hat der Begriff Strasse eine andere Bedeutung.', 'Schliesslich ist das alles.']);
+  check('a paragraph about a word keeps it', !about.includes('Straße') && /[Ss]chließlich/.test(about), about);
 }
 
 console.log(failures ? `\n${failures} failed` : '\nall passed');

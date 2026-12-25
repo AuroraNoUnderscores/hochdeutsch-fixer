@@ -521,7 +521,8 @@ function resolveReflowedLineHits(state, run, hits, p, end) {
     if (entry.starts < p) { entry.drop = true; continue; }
     if (state.lineEnd.get(entry.of) > end) {
       const drawn = state.keys.slice(entry.starts, end);
-      const rest = keep(drawn, entry.text);
+      // (a justified line is set whole: its gaps share its width)
+      const rest = entry.line.justify && !MARKS.test(drawn) ? null : keep(drawn, entry.text);
       if (rest != null) {
         (run.carry ||= new Map()).set(entry.of, { from: end, text: rest });
         entry.kept = true;
@@ -589,6 +590,10 @@ function canvas(page, operatorList) {
   const state = ready.get(page._pageIndex);
   if (!state || !state.ranges.length) return undefined;
   const run = { cursor: 0, ops: operatorList };
+  // Zoomed in far, pdf.js draws only the runs in view (operationsFilter, by where
+  // each was drawn). A changed line needs the runs before it on its line: all are drawn.
+  if (page.recordedBBoxes !== null || !Object.getOwnPropertyDescriptor(page, 'recordedBBoxes')?.get)
+    Object.defineProperty(page, 'recordedBBoxes', { configurable: true, get: () => null, set() {} });
 
   const draw = (gfx, glyphs) => {
     const font = gfx.current.font;
@@ -692,8 +697,10 @@ function canvas(page, operatorList) {
 
     let hits = state.ranges.filter(r => r.k1 > p && r.k0 < end);
     if (!hits.length) {
-      const list = [...glyphs];
-      return carryIn(list, null) ? { glyphs: list, scale: 1, more: null } : null;
+      const list = [...glyphs], items = [...gItem];
+      if (!carryIn(list, items)) return null;
+      if (!partial) placed(state, glyphs, gItem, list, items, 1, perUser, advOf);
+      return { glyphs: list, scale: 1, more: null };
     }
 
     hits = resolveReflowedLineHits(state, run, hits, p, end);
@@ -812,7 +819,7 @@ function canvas(page, operatorList) {
 
     // (an accent drawn on its own takes no room in its line: LaTeX sets the
     // letter under it where the accent began, so dropping it moves nothing)
-    if (!line && perUser && !partial) placed(state, glyphs, gItem, out, outItem, scale, perUser, advOf, hits);
+    if (!line && perUser && !partial) placed(state, glyphs, gItem, out, outItem, scale, perUser, advOf);
     return { glyphs: out, scale, more };
   };
 
@@ -858,7 +865,7 @@ function canvas(page, operatorList) {
 // after it, narrows the gaps or squeezes the run, a shorter one widens them. The
 // text layer is made after the canvas, and takes its words' places from here,
 // so the highlight lies on the word as drawn: { dx, w } in page space.
-function placed(state, before, beforeItem, after, afterItem, scale, perUser, advOf, hits) {
+function placed(state, before, beforeItem, after, afterItem, scale, perUser, advOf) {
   const extent = (list, items, scl) => {
     const m = new Map();
     let x = 0;
@@ -874,10 +881,12 @@ function placed(state, before, beforeItem, after, afterItem, scale, perUser, adv
     return m;
   };
   const old = extent(before, beforeItem, 1), now = extent(after, afterItem, scale);
-  for (const r of hits) {
-    if (r.of != null || r.item == null) continue;
-    const o = old.get(r.item), e = now.get(r.item);
-    if (o && e) (state.drawn ||= new Map()).set(r.item, { dx: (e.a - o.a) / perUser, w: (e.b - e.a) / perUser });
+  // (every item of the run: the words after a changed one moved with it)
+  for (const [item, e] of now) {
+    const o = old.get(item);
+    if (!o || state.byItem.get(item)?.some(ed => ed.line)) continue;
+    const dx = (e.a - o.a) / perUser, w = (e.b - e.a) / perUser;
+    if (state.byItem.has(item) || Math.abs(dx) > 0.05) (state.drawn ||= new Map()).set(item, { dx, w });
   }
   refitSoon();
 }
@@ -947,7 +956,7 @@ function sameFontAndBaseline(a, b) {
 function layerItems(state) {
   const per = state.items.map((it, n) => {
     const list = state.byItem.get(n);
-    return list ? edited(it, list, state.drawn?.get(n)) : [{ item: it, marks: [] }];
+    return list || state.drawn?.has(n) ? edited(it, list || [], state.drawn?.get(n)) : [{ item: it, marks: [] }];
   });
   const flat = per.flat().filter(o => typeof o.item.str === 'string');
   if (!flat.some(o => ACCENT.test(o.item.str))) return per;
@@ -1004,7 +1013,7 @@ function textStream(page, opts = {}) {
         value.items = value.items.flatMap(it => {
           if (typeof it.str !== 'string') return [it];
           const own = all[n++];
-          if (!own || (!state.byItem.has(n - 1) && own[0].item.str === it.str)) return [it];   // as pdf.js has it
+          if (!own || (!state.byItem.has(n - 1) && !state.drawn?.has(n - 1) && own[0].item.str === it.str)) return [it];   // as pdf.js has it
           return own.map(({ item }) => (opts.disableNormalization ? item : { ...item, str: norm(item.str) }));
         });
       }

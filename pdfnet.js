@@ -128,19 +128,27 @@ const header = (headers, name) => headers.find(h => h.name.toLowerCase() === nam
 
 function filenameOf(disposition) {
   if (!disposition) return null;
+  // raw UTF-8, which a header's text reads as Latin-1: "PrÃ¼fung.pdf"
+  if (/^[\0-\xff]*$/.test(disposition)) {
+    try { disposition = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(disposition, c => c.charCodeAt(0))); } catch {}
+  }
   const star = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/.exec(disposition);
   if (star) { try { return decodeURIComponent(star[1].trim()); } catch {} }
-  const plain = /filename\s*=\s*("?)([^";]+)\1/.exec(disposition);
-  return plain ? plain[2].trim() : null;
+  const plain = /filename\s*=\s*(?:"([^"]*)"|([^";]+))/.exec(disposition);
+  return (plain && (plain[1] ?? plain[2]).trim()) || null;
 }
 
 function onHeaders(d) {
   if (d.statusCode < 200 || d.statusCode >= 300 || d.statusCode === 206) return;
   const type = header(d.responseHeaders, 'content-type');
-  if (!type || !/^\s*application\/(x-)?pdf\s*(;|$)/i.test(type.value)) return;
+  const disposition = header(d.responseHeaders, 'content-disposition')?.value;
+  // (sent to be saved: the browser downloads it, as without the extension)
+  if (!type || /^\s*attachment/i.test(disposition || '')) return;
+  // "some file" under a PDF's name opens in the tab too
+  const unnamed = /^\s*application\/octet-stream\s*(;|$)/i.test(type.value) && /\.pdf$/i.test(new URL(d.url).pathname);
+  if (!unnamed && !/^\s*application\/(x-)?pdf\s*(;|$)/i.test(type.value)) return;
   if (!wanted(d.url)) return;
 
-  const disposition = header(d.responseHeaders, 'content-disposition')?.value;
   const lengthHeader = header(d.responseHeaders, 'content-length')?.value;
   const encoded = header(d.responseHeaders, 'content-encoding')?.value;
   // a compressed transfer's length is not the PDF's
@@ -160,12 +168,12 @@ function onHeaders(d) {
   filter.onstop = async () => {
     await written;
     filter.close();
-    endLoad(load);
+    // (Firefox calls a transfer that broke off stopped, not failed)
+    if (load.length > load.size) failLoad(load, 'broken off'); else endLoad(load);
   };
   filter.onerror = () => failLoad(load, filter.error);
   // The viewer is HTML; and the PDF's own headers must not stop it from running:
-  // a Content-Security-Policy for the PDF, or an attachment disposition (the
-  // browser shows those PDFs inline too). The bytes are still the PDF.
+  // a Content-Security-Policy for the PDF, say. The bytes are still the PDF.
   const drop = /^(content-type|content-security-policy|content-security-policy-report-only|content-disposition|x-content-type-options|content-length)$/i;
   return {
     responseHeaders: [
@@ -271,6 +279,7 @@ export async function local({ data, name }, sender) {
     endLoad(load);
     keepLoad(load);
   }
+  if (!wanted(new URL(url).searchParams.get('file'))) return { off: true };
   if (!load || !load.done || !load.size) return null;
   return localViewerHtml();
 }
@@ -414,7 +423,10 @@ export async function download({ data, filename }) {
   // only ever a PDF, under a PDF's name
   const head = new Uint8Array(data, 0, Math.min(1024, data.byteLength));
   if (!new TextDecoder('latin1').decode(head).includes('%PDF-')) return;
-  filename = String(filename || 'document.pdf').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_');
+  filename = String(filename || 'document.pdf').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').replace(/\p{Zs}/gu, ' ').replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, '').replace(/^[\s.~]+/, '');
+  // (downloads.download refuses invisible characters, a leading dot and very long names)
+  if (filename.length > 200) filename = filename.slice(0, 196) + '.pdf';
+  if (/^pdf$/i.test(filename)) filename = 'document.pdf';
   if (!/\.pdf$/i.test(filename)) filename += '.pdf';
   const blob = new Blob([data], { type: 'application/pdf' });
   const href = URL.createObjectURL(blob);

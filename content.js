@@ -24,7 +24,7 @@
   let reported = '', reportTimer = null, lateTimer = null, domVersion = 0;
   let highlight = false;
   let rejects = [];     // places the reader put back (engine.js, rejection)
-  let peeking = false, peekTimer = null;
+  let peeking = false, peekTimer = null, missed = false; // missed: the page changed while peeking
 
   // Tell the background what this frame has done, so the popup can add up all
   // frames. Work often happens in an iframe the popup never talks to.
@@ -348,7 +348,7 @@
     if (!want) { hide(true); tip?.host.remove(); }
   }
 
-  const SKIP = 'script,style,noscript,textarea,input,select,code,pre,kbd,samp,svg,math,.katex,mjx-container,.MathJax,[contenteditable=""],[contenteditable="true"]';
+  const SKIP = 'script,style,noscript,textarea,input,select,datalist,code,pre,kbd,samp,svg,math,.katex,mjx-container,.MathJax,[contenteditable=""],[contenteditable="true"]';
   // Quotes, definitions, titles, abbreviations and variables around a word or
   // two name it rather than use it. Italics only do where something says so:
   // quotation marks around them, a naming word beside them ("sagt man
@@ -405,7 +405,7 @@
     return v;
   }
   const BLOCK = 'p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,figcaption,dd,dt,section,article,main,div,body';
-  const blocks = new WeakMap();
+  let blocks = new WeakMap();
   const taggedGerman = new WeakMap();   // element with a lang of its own: reads German?
 
   // A text node as the site wrote it, not as this extension changed it: the
@@ -433,7 +433,8 @@
   // text nodes joined through inline elements, broken by anything else (a
   // <br>, a block, text not to convert). Two pieces with letters touching
   // across the boundary stay apart: a menu's "<a>Home</a><a>Velo</a>" is two
-  // words to the reader, set apart by the page's style.
+  // words to the reader, set apart by the page's style. Not where the page only
+  // marked part of a word (a search hit), or split one text in two nodes.
   const WORDISH = /[\p{L}\p{N}]/u;
   function runsIn(root, cache) {
     const out = [];
@@ -446,7 +447,8 @@
           if (!eligible(n)) { cut(); continue; }
           const prev = cur[cur.length - 1];
           const prevText = prev ? origText(prev) : '', curText = origText(n);
-          if (prevText && curText && WORDISH.test(prevText.slice(-1)) && WORDISH.test(curText[0])) cut();
+          if (prevText && curText && WORDISH.test(prevText.slice(-1)) && WORDISH.test(curText[0])
+            && n.previousSibling !== prev && !n.parentElement.closest('mark') && !prev.parentElement.closest('mark')) cut();
           cur.push(n);
         } else if (n.nodeType === Node.ELEMENT_NODE) {
           if (inline(n, cache)) visit(n); else cut();
@@ -472,9 +474,17 @@
 
   // The block a text node sits in: its text decides the language, and gives the
   // rules the topic they need for words like "Busse" (fine, or buses?).
+  const lengths = new WeakMap();
+  function textLength(el) {
+    const old = lengths.get(el);
+    if (old?.ver === domVersion) return old;
+    const t = el.textContent, v = { ver: domVersion, len: t.length, trimmed: t.trim().length };
+    lengths.set(el, v);
+    return v;
+  }
   function blockInfo(node) {
     let el = node.parentElement?.closest(BLOCK);
-    while (el && el !== document.body && el.textContent.trim().length < 60 && el.parentElement)
+    while (el && el !== document.body && textLength(el).trimmed < 60 && el.parentElement)
       el = el.parentElement.closest(BLOCK);
     if (!el) {
       const rn = node.parentElement?.getRootNode?.();
@@ -483,7 +493,7 @@
       }
     }
     if (!el) return { german: false, text: '' };
-    const len = el.textContent.length;
+    const len = textLength(el).len;
     let info = blocks.get(el);
     if (!info || Math.abs(info.len - len) > 40) {
       const text = visibleText(el);
@@ -737,9 +747,9 @@
     const released = [];
     oldRun.nodes.forEach((n, i) => {
       if (originals.get(n) !== oldRun) return;
-      if (!keepSet?.has(n) && n.isConnected) {
+      if (!keepSet?.has(n)) {
         if (n.nodeValue === oldRun.convs[i]) n.nodeValue = oldRun.origs[i];
-        released.push(n);
+        if (n.isConnected) released.push(n);
       }
       originals.delete(n);
     });
@@ -974,7 +984,7 @@
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: [...ATTRS, 'data-hdfx-pdf'],
+    attributeFilter: [...ATTRS, 'data-hdfx-pdf', 'contenteditable'],
   };
   const observedShadows = new Set();
   function observeShadow(sr) {
@@ -1005,6 +1015,7 @@
         for (const run of runsIn(r, styleCache)) discovered.push({ run, visible: inView(run[0]) });
       }
     };
+    if (root.shadowRoot && !ownNode(root)) shadowRoots.push(root.shadowRoot);
     scanTree(root);
     for (let si = 0; si < shadowRoots.length; si++) {
       observeShadow(shadowRoots[si]);
@@ -1031,21 +1042,48 @@
   // its ss and its words that German also uses stay as written; a page with
   // something Swiss in it (a Swiss word, a Swiss ss, francs) is Swiss, so those
   // words take their Swiss meaning also in a paragraph that shows none itself.
+  function pageStart() {
+    const title = document.querySelector('title');
+    return (title ? visibleText(title) : '') + visibleText(document.body || document.documentElement, 6000);
+  }
   function checkPage(late) {
     if (pageMeta) return;
-    const title = document.querySelector('title');
-    const t = (title ? visibleText(title) : '') + visibleText(document.body || document.documentElement, 6000);
+    const t = pageStart();
     const german = E.germanSpelling(t, 3);
     if (E.isMeta(t, 'page')) {
       pageMeta = true;
       revert();
-    } else if (late && german && !pageGerman) {
-      stop();                          // the article rendered late: redo the page as German
+      watch();                         // the page may move on to another article
+    } else if (late && german !== pageGerman) {
+      stop();                          // the article rendered late: redo the page with the new verdict
       start();
       return;
     }
     pageGerman = german;
     pageSwiss = E.isSwiss(t);
+  }
+
+  // A page that swaps its article without loading anew needs a new verdict:
+  // the first one was about another text.
+  const here = () => location.href.split('#')[0];
+  let pageUrl = '', navTimer = null;
+  function recheck() {
+    if (!active) return;
+    const t = pageStart();
+    if (E.isMeta(t, 'page') === pageMeta && E.germanSpelling(t, 3) === pageGerman) { pageSwiss = E.isSwiss(t); return; }
+    stop();
+    start();
+  }
+
+  // A page that keeps putting its own text back wins: without this the two
+  // rewrite each other until the tab hangs.
+  const rewrites = new WeakMap();
+  function contested(node) {
+    const run = originals.get(node), now = Date.now();
+    if (!run || shows(run, node) || node.nodeValue !== run.origs[run.nodes.indexOf(node)]) return false;
+    let r = rewrites.get(node);
+    if (!r || now - r.since > 2000) rewrites.set(node, r = { since: now, n: 0 });
+    return ++r.n > 20;
   }
 
   const ownNode = n => n.nodeType === Node.ELEMENT_NODE && (n.id === STYLE_ID || n.tagName === 'HOCHDEUTSCH-FIXER-TIP');
@@ -1054,21 +1092,41 @@
     if (isPdfViewer()) return;
     active = true;
     pageMeta = false;
+    pageUrl = here();
+    blocks = new WeakMap();            // a block may hold another article by now
     domVersion++;
     checkPage(false);
     if (pageMeta) return;
     walk(document.documentElement);
     clearTimeout(lateTimer);
     lateTimer = setTimeout(() => active && checkPage(true), 1500); // late-rendered articles
+    watch();
+    armPeek(true);
+    report();
+  }
+
+  function watch() {
+    observer?.disconnect();
     observer = new MutationObserver(muts => {
       if (isPdfViewer()) { stop(); return; }
-      if (peeking) return;
+      if (here() !== pageUrl) {
+        pageUrl = here();
+        blocks = new WeakMap();
+        clearTimeout(navTimer);
+        navTimer = setTimeout(() => { recheck(); navTimer = setTimeout(recheck, 2500); }, 700);
+      }
+      if (pageMeta) return;
+      if (peeking) { missed = true; return; }
       domVersion++;
       let hadRemoved = false;
       const added = [], dirtyRoots = new Set();
       for (const m of muts) {
         if (m.type === 'characterData') {
-          if (m.target.isConnected) fix(m.target);
+          if (m.target.isConnected && !contested(m.target)) fix(m.target);
+        } else if (m.attributeName === 'contenteditable') {
+          if (m.target.isContentEditable) {
+            for (const run of runs()) if (run.nodes.some(n => m.target.contains(n))) releaseRun(run);
+          } else if (m.target.isConnected) walk(m.target);
         } else if (m.type === 'attributes') {
           if (m.attributeName !== 'data-hdfx-pdf' && m.target.isConnected) fixAttr(m.target, m.attributeName);
         } else if (m.type === 'childList') {
@@ -1089,10 +1147,8 @@
       }
       if (reconvert) for (const n of reconvert) if (!originals.has(n) && n.isConnected) fix(n);
     });
-    observer.observe(document.documentElement, OBS_OPTS);
+    observer.observe(document, OBS_OPTS);
     for (const sr of observedShadows) if (sr.host?.isConnected) observer.observe(sr, OBS_OPTS);
-    armPeek(true);
-    report();
   }
 
   function revert() {
@@ -1118,6 +1174,8 @@
 
   function stop() {
     active = false;
+    missed = false;
+    clearTimeout(navTimer);
     revert();
   }
 
@@ -1241,7 +1299,10 @@
     observer?.takeRecords();
     if (on) hide(true);
     paint();
-    if (!on && active) report();
+    if (!on && active) {
+      report();
+      if (missed) { missed = false; pruneDisconnected(); walk(document.documentElement); }
+    }
   }
 
   const stopPeek = () => {

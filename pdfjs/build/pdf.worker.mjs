@@ -36105,7 +36105,7 @@ class PartialEvaluator {
           category,
           originalCharCode
         } = glyph;
-        if (category.isInvisibleFormatMark) {
+        if (category.isInvisibleFormatMark && glyph.unicode !== "\u00ad") {
           continue;
         }
         let charSpacing = baseCharSpacing + (i + 1 === ii ? extraSpacing : 0);
