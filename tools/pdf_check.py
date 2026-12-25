@@ -6,7 +6,7 @@ Firefox build). Serves this folder itself; needs nothing but Python.
 
 The test PDFs are in dev/pdf/ (made by dev/pdf/make.py).
 """
-import functools, glob, gzip, http.server, json, os, sys, tempfile, threading, time
+import functools, glob, gzip, http.server, json, os, re, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,6 +32,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         # ?gzip, ?nolength: a PDF whose length the browser is not told
         name, _, how = self.path.partition('?')
+        if how == 'slow': return self.slow(Path(self.translate_path(name)).read_bytes())
         if how not in ('gzip', 'nolength'): return super().do_GET()
         data = Path(self.translate_path(name)).read_bytes()
         self.send_response(200)
@@ -42,6 +43,29 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
             self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+    def slow(self, data):
+        # ?slow: the PDF grown by 8 MB, its table of contents (xref) after them,
+        # downloading for 16 s; parts of it at once
+        old = data.rindex(b'startxref')
+        prev = int(data[old + 9:].split()[0])
+        trailer = data[data.rindex(b'trailer'):old]
+        root, size = re.search(rb'/Root\s+\d+ \d+ R', trailer)[0], re.search(rb'/Size\s+\d+', trailer)[0]
+        data += b'\n' + b'%' + b'x' * (8 << 20) + b'\n'
+        at = len(data)
+        data += b'xref\n0 1\n0000000000 65535 f \ntrailer\n<<' + root + size + b'/Prev %d>>\nstartxref\n%d\n%%%%EOF\n' % (prev, at)
+        part = re.match(r'bytes=(\d+)-(\d+)', self.headers.get('Range', ''))
+        self.send_response(206 if part else 200)
+        self.send_header('Content-Type', 'application/pdf')
+        self.send_header('Accept-Ranges', 'bytes')
+        total = len(data)
+        if part:
+            data = data[int(part[1]):int(part[2]) + 1]
+            self.send_header('Content-Range', f'bytes {part[1]}-{part[2]}/{total}')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        for i in range(0, len(data), 1 << 18):
+            self.wfile.write(data[i:i + (1 << 18)])
+            if not part: time.sleep(0.5)
 
 
 def main():
@@ -56,6 +80,8 @@ def main():
         z = Zen(extensions=ext)
         try:
             z.nav(base + 'english.pdf'); z.wait(READY, 40); time.sleep(3)
+            # the browser's announcement of new features, shown once per profile
+            z.js("document.getElementById('pdfFeaturesNotification')?.remove(), dispatchEvent(new Event('resize')), 1"); time.sleep(1)
             shots[label] = open(z.shot(os.path.join(tmp, label + '.png')), 'rb').read()
             styles[label] = json.loads(z.js(STYLE))
             if label == 'extension':
@@ -80,6 +106,12 @@ def main():
         for how in ['gzip', 'nolength']:
             z.nav(base + 'swiss-arial.pdf?' + how); z.wait(READY, 20); time.sleep(2)
             check(f'opens without a known length ({how})', 'Fahranfänger' in z.js(TEXT))
+        # a large PDF opens, converted, long before it is downloaded
+        start = time.time()
+        z.nav(base + 'swiss-arial.pdf?slow', wait='none')
+        z.wait(f"location.search === '?slow' && {TEXT}.includes('Fahranfänger') ? 'ok' : ''", 30, 0.1)
+        took = time.time() - start
+        check('opens before the download is over', took < 8, f'{took:.1f} s')
         # LaTeX's old encoding draws "ü" as "¨" over "u": read as written, converted, nothing in the way
         z.nav(base + 'latex.pdf'); z.wait(READY, 40); time.sleep(4)
         text = z.js(TEXT)
@@ -126,6 +158,12 @@ def main():
             time.sleep(0.5)
         saved = glob.glob(dl + '/*')
         check('save gives the original PDF', len(saved) == 1 and open(saved[0], 'rb').read() == (ROOT / 'dev/pdf/swiss-arial.pdf').read_bytes(), str(saved))
+
+        # The model answers: without it the rules' text stands, and nothing else would show it is gone
+        z.nav('moz-extension://0d0d0d0d-0000-4000-8000-000000000001/popup.html')
+        got = z.js("browser.runtime.sendMessage({ type: 'rank', jobs: [{ type: 'eszett', text: 'Die Strasse ist gross und nass.', offsets: [8, 19, 28], spans: [] }] })"
+                   ".then(r => String(r?.[0]?.ss?.map(p => p > 0.5)))")
+        check('the model decides ss or ß', got == 'true,true,false', got)
 
         # 6. A page cannot pass itself off as the viewer.
         z.nav(base + 'fake.html'); time.sleep(3)

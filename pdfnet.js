@@ -85,13 +85,12 @@ async function viewerHtml() {
     <title>PDF.js viewer</title>
     <link rel="icon" type="image/svg+xml" href="${EXT}pdfjs/skin/pdf.svg" />
     <script id="hdfx-ftl" type="text/plain">${esc(ftl.text)}</script>
-    <script src="${EXT}pdfpage.mjs" type="module"></script>
-    <script src="${EXT}pdfjs/build/pdf.mjs" type="module"></script>
+    <link rel="modulepreload" href="${EXT}pdfpage.mjs">
+    <link rel="modulepreload" href="${EXT}pdfjs/build/pdf.mjs">
+    <link rel="modulepreload" href="${EXT}pdfjs/web/viewer.mjs">
     <link rel="stylesheet" href="${EXT}pdfjs/web/viewer.${platform}.css">
-    <script src="${EXT}pdfjs/web/viewer.mjs" type="module"></script>
-    <script src="${EXT}pdfjs/pdfFeaturesNotification.mjs" type="module"></script>
   </head>
-  ${body}
+  ${body.replace('</body>', `<script src="${EXT}pdfstart.mjs" type="module" async></script>\n  </body>`)}
 </html>`;
     })();
   }
@@ -148,6 +147,9 @@ function onHeaders(d) {
   const length = lengthHeader && (!encoded || encoded === 'identity') ? +lengthHeader : undefined;
   const load = newLoad(d.url, d.tabId, d.frameId, filenameOf(disposition), length);
   load.embedded = d.type === 'object';
+  // The viewer may ask the server for a part ahead of the download (pdfview.js)
+  load.ranges = d.method === 'GET' && length > 0 && /\bbytes\b/i.test(header(d.responseHeaders, 'accept-ranges')?.value || '');
+  load.etag = header(d.responseHeaders, 'etag')?.value;
   keepLoad(load);
   const filter = browser.webRequest.filterResponseData(d.requestId);
   const html = viewerHtml().then(t => new TextEncoder().encode(t));
@@ -186,15 +188,27 @@ browser.runtime.onConnect.addListener(port => {
   if (!load) { port.postMessage({ type: 'missing' }); port.disconnect(); return; }
   load.ports.add(port);
   port.postMessage({
-    type: 'start', url: load.url, filename: load.filename, length: load.length,
+    type: 'start', url: load.url, filename: load.filename, length: load.length, ranges: load.ranges, etag: load.etag,
     data: load.size ? joined(load) : null, done: load.done, failed: load.failed,
   });
+  if (!load.done && load.length - load.size > 256 * 1024) startEngine(port.sender);
   port.onDisconnect.addListener(() => {
     load.ports.delete(port);
     // keep the bytes while the same document may still ask (a reload of the frame reconnects)
     setTimeout(() => { if (!load.ports.size) dropLoad(load); }, 30000);
   });
 });
+
+// The engine's content scripts come once a page is complete, which this one is
+// only when the PDF is downloaded: a large one's viewer gets them at once.
+// (They come again at the end, and then only define the same things anew.)
+async function startEngine({ tab, frameId = 0 }) {
+  const idle = browser.runtime.getManifest().content_scripts.find(c => c.run_at === 'document_idle').js;
+  try {
+    for (const file of idle) if (!file.endsWith('content.js'))
+      await browser.tabs.executeScript(tab.id, { file: new URL(file, EXT).href, frameId, runAt: 'document_start' });
+  } catch (err) { console.warn('[Hochdeutsch-Fixer] engine:', err); }   // closed meanwhile; or they come at the end
+}
 
 browser.tabs.onRemoved.addListener(tabId => {
   shown.delete(tabId);
@@ -208,16 +222,24 @@ browser.tabs.onRemoved.addListener(tabId => {
 // once (a click on its name, or dropping it); its bytes then go to the same
 // viewer as any PDF's, kept here like a download's.
 const LOCAL = EXT + 'pdflocal.html';
-const shown = new Map();   // tabId -> the file:// PDF its pdflocal.html is for
+const shown = new Map();   // tabId -> { url, at, there }: the file:// PDF its pdflocal.html is for, and whether the tab got there
 const isLocalPdf = url => { try { const u = new URL(url); return u.protocol === 'file:' && /\.pdf$/i.test(u.pathname); } catch { return false; } };
 
 browser.tabs.onUpdated.addListener((tabId, info) => {
-  if (!info.url || info.url.startsWith(LOCAL)) return;
+  if (!info.url) return;
+  const was = shown.get(tabId);
+  if (info.url.startsWith(LOCAL)) {   // (the page of the PDF before may still report itself)
+    if (was && new URL(info.url).searchParams.get('file') === was.url.replace(/#.*/, '')) was.there = true;
+    return;
+  }
+  // Firefox may name the file twice, on the way to pdflocal.html and on the way back
+  if (was?.url === info.url && !was.there && Date.now() - was.at < 5000) return;
   // Back from pdflocal.html (or its "Firefox's viewer" button) shows the PDF as Firefox does
-  const back = shown.get(tabId) === info.url;
+  const back = was?.url === info.url && was.there;
   shown.delete(tabId);
+  if (back) shown.set(tabId, { url: info.url, at: Date.now(), there: false });
   if (back || !isLocalPdf(info.url) || !wanted(info.url)) return;
-  shown.set(tabId, info.url);
+  shown.set(tabId, { url: info.url, at: Date.now(), there: false });
   // the file in the query; its #page=… stays the hash, which the viewer reads as for any PDF
   const u = new URL(info.url), hash = u.hash;
   u.hash = '';
@@ -233,7 +255,7 @@ async function localViewerHtml() {
   const files = browser.runtime.getManifest().content_scripts.flatMap(c => c.js)
     .map(f => new URL(f, EXT).href).filter(u => !u.endsWith('/content.js'));
   const tags = [...new Set(files)].map(u => `<script src="${u}"></script>`).join('\n    ');
-  return html.replace('<script src="' + EXT + 'pdfpage.mjs"', tags + '\n    <script src="' + EXT + 'pdfpage.mjs"');
+  return html.replace('</head>', tags + '\n  </head>');
 }
 
 // pdflocal.js: the file the reader handed over (data), or, when the page is
@@ -260,7 +282,7 @@ export async function local({ data, name }, sender) {
 const HELPER = 'hochdeutsch_fixer';
 export async function localNative(sender) {
   const url = sender.url, tabId = sender.tab?.id ?? -1, frameId = sender.frameId ?? 0;
-  const file = shown.get(tabId);
+  const file = shown.get(tabId)?.url;
   if (!url?.startsWith(LOCAL) || !file) return { error: 'this tab was not opening a PDF from this computer' };
   const want = new URL(file);
   want.hash = '';

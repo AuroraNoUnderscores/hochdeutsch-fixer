@@ -20,7 +20,7 @@
 //   Other ss-words go to the language model unless listed in ssKeep.
 // A text about the liturgy: "das Lavabo nach der Gabenbereitung" is the priest's
 // hand-washing, not a washbasin.
-const LITURGY = 'messe\\b|gottesdienst|liturg|eucharist|kirche|kirchlich|church|catholic|katholisch|priest|pfarr|parish|zelebr|celebrant|ministrant|altar|gabenbereitung|offertor|kommunion|communion|homil|predigt|sermon|kyrie|sanctus|agnus dei|requiem|tridentin|novus ordo|sakrist|sacrist|hostie|kelch|chalice|psalm|ritus|\\brite\\b';
+var LITURGY = 'messe\\b|gottesdienst|liturg|eucharist|kirche|kirchlich|church|catholic|katholisch|priest|pfarr|parish|zelebr|celebrant|ministrant|altar|gabenbereitung|offertor|kommunion|communion|homil|predigt|sermon|kyrie|sanctus|agnus dei|requiem|tridentin|novus ordo|sakrist|sacrist|hostie|kelch|chalice|psalm|ritus|\\brite\\b';
 globalThis.HD_DICT = {
   nouns: [
     // Verkehr

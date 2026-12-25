@@ -1,7 +1,8 @@
 // Holds the baby LLM for the whole browser session and answers ranking requests
 // from content scripts, one at a time. Decisions are cached; context-free ones
 // (a word's ß spelling) by word, so a page full of "Strasse" costs one call.
-import { load, score, eszett, MODEL } from './llm.js';
+import { MODEL } from './llm.js';
+import { load, score, eszett } from './llmclient.js';
 import { download as pdfDownload, verify as pdfVerify, local as pdfLocal, localNative as pdfLocalNative, waitForNativeIdle } from './pdfnet.js';
 
 const state = { status: 'idle', progress: 0, decided: 0, error: null, model: MODEL };
@@ -76,14 +77,19 @@ function promoteRank(tabId, page) {
   }
 }
 
+const keyOf = j => (j.type === 'eszett' ? JSON.stringify(['eszett', j.text, j.offsets, j.spans])
+  : j.cf && j.key ? j.key : JSON.stringify([j.texts, j.def, j.conf]));
+
 async function runRankJob(j, general) {
+  const key = keyOf(j);
   if (j.type === 'eszett') {                        // ss/ß for a whole text, one pass
+    if (cache.has(key)) return cache.get(key);
     const r = await eszett(j.text, j.offsets, j.spans);
     state.decided += j.offsets.length;
+    cache.set(key, r);
     return r;
   }
   if (!general) return null;
-  const key = j.cf && j.key ? j.key : JSON.stringify([j.texts, j.def, j.conf]);
   if (cache.has(key)) return cache.get(key);
   const scores = await score(j.texts);
   let best = scores.indexOf(Math.max(...scores));
@@ -138,6 +144,9 @@ async function pumpRankQueue() {
 async function rank(jobs, sender, { priority = 1, page = null } = {}) {
   const { llm = true } = await browser.storage.local.get('llm');
   if (!llm) return null;
+  // all answered before (a page opened again): no waiting behind other pages
+  const keys = jobs.map(keyOf);
+  if (keys.every(k => cache.has(k))) return keys.map(k => cache.get(k));
   const tabId = sender?.tab?.id;
   const epoch = tabId != null ? (tabEpoch.get(tabId) || 0) : null;
   // The general model downloads; if it cannot (offline, blocked), the bundled

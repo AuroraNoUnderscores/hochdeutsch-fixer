@@ -7,8 +7,9 @@
 //   pdfview.js (the content script) for the page's converted text, then swaps
 //   the glyphs of changed words as they are drawn and the words in the text
 //   layer used for selecting, copying and finding.
-import { textStream, onRedraw, highlightLayer, waitForForegroundIdle } from './pdfhooks.mjs';
+import { textStream, loadFaces, onRedraw, highlightLayer, waitForForegroundIdle } from './pdfhooks.mjs';
 
+loadFaces();   // while pdf.js itself still loads
 const BASE = new URL('pdfjs/', import.meta.url).href;
 globalThis.__hdfxBase = BASE;
 const root = document.documentElement;
@@ -286,7 +287,8 @@ globalThis.pdfjsPreloadedWorker = location.protocol === 'moz-extension:'
 onRedraw(idx => {
   const app = globalThis.PDFViewerApplication;
   const view = app?.pdfViewer?.getPageView(idx);
-  if (view) { view.reset?.(); app.pdfViewer.update?.(); app.forceRendering?.(); }
+  // the page stays as it is until it is drawn anew
+  if (view) { view.reset?.({ keepCanvasWrapper: true }); app.pdfViewer.update?.(); app.forceRendering?.(); }
   app?.pdfThumbnailViewer?.getThumbnail?.(idx)?.reset?.();
   if (findLayers.has(idx)) { findLayers.get(idx).remove(); findLayers.delete(idx); findQueue.push(idx); pumpFind(); }
 });

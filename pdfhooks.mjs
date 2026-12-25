@@ -198,9 +198,11 @@ function prepare(page, { bg = false } = {}) {
     if (bg) bgPending.add(idx);
     else fgPages.add(idx);
     pages.set(idx, (async () => {
-      await loadFaces();
-      if (await scanned(page)) tell('image-only', {});
-      const tc = await page.getTextContent({ __hdfxRaw: true, disableNormalization: true });
+      // (nothing to hand back in Firefox, whose viewer reads no scans either)
+      const isScan = globalThis.__hdfxBase ? false : scanned(page);
+      const [tc] = await Promise.all([page.getTextContent({ __hdfxRaw: true, disableNormalization: true }), loadFaces()]);
+      // (a page with text settles it, without waiting for the check)
+      if (!tc.items.some(it => typeof it.str === 'string' && /\S/.test(it.str)) && await isScan) tell('image-only', {});
       const items = tc.items.filter(it => typeof it.str === 'string');
       const lite = items.map(it => ({ str: it.str, eol: !!it.hasEOL, t: it.transform, w: it.width, h: it.height, f: it.fontName, ff: tc.styles[it.fontName]?.fontFamily }));
       const { edits = [], version = 0 } = (await ask('page', { page: idx, items: lite, view: page.view, bg })) || {};
@@ -1255,4 +1257,4 @@ function armHover() {
 }
 
 globalThis.__hdfx = { prepare, canvas, textStream };
-export { prepare, canvas, textStream, highlightLayer, waitForForegroundIdle };
+export { prepare, canvas, textStream, loadFaces, highlightLayer, waitForForegroundIdle };

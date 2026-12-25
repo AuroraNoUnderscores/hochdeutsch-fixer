@@ -724,6 +724,11 @@ globalThis.HD_PDFTEXT = (() => {
   }
 
   // reply(answer): the page's edits; redraw(answer): better edits after it was drawn
+  // How long a page waits to be drawn once, with the model's picks. A model
+  // that has read the text before answers in time; otherwise the page appears
+  // with the rules' text, and is drawn again should the model change it.
+  const GRACE = 50;
+
   async function convertPage({ page: idx, items, view, bg = false }, reply, redraw) {
     const E = await engine();
     settings ||= await loadSettings();
@@ -764,7 +769,7 @@ globalThis.HD_PDFTEXT = (() => {
     let timer = null;
     const armFallback = () => {
       if (timer || answered) return;
-      timer = setTimeout(() => { tally(idx, jobs); answer(1, false); }, 1200);
+      timer = setTimeout(() => { tally(idx, jobs); answer(1, false); }, GRACE);
     };
     if (!bg) armFallback();
     else bgInFlight.set(idx, armFallback);

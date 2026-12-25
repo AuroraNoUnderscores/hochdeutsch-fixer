@@ -307,6 +307,11 @@ How, since no extension can reach the built-in viewer:
    frames, `<embed>`, `<object>`) with that viewer as a page instead, keeps the
    PDF's bytes and streams them to it as they arrive, the way the browser does,
    so the first page appears before a large file has finished downloading.
+   The page stays open for that long, so the viewer is started from within it
+   (`pdfstart.mjs`), and parts the first page needs from further on (most PDFs
+   list their pages at the end) are asked of the server where it allows that.
+   A page is drawn after at most 0.05 s of waiting for the model, and drawn
+   again if the model changes it.
 3. **What the browser does for its viewer** (preferences, the PDF's bytes,
    saving, its strings) is done by `pdfview.js`, answering the viewer's requests
    the way the browser would, with the browser's default `pdfjs.*` settings.

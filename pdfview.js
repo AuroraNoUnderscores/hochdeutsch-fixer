@@ -135,11 +135,51 @@
         this.chunks = [out];
         return out;
       },
+      slice(begin, end) {
+        const out = new Uint8Array(Math.max(0, Math.min(end, this.size) - begin));
+        let at = 0;   // where the chunk starts
+        for (const c of this.chunks) {
+          const from = Math.max(begin, at), to = Math.min(end, at + c.byteLength);
+          if (from < to) out.set(c.subarray(from - at, to - at), from - begin);
+          at += c.byteLength;
+          if (at >= end) break;
+        }
+        return out;
+      },
+      // A part of the PDF the viewer needs now: most PDFs list their pages at
+      // the end, so without it the first page waits for the whole download.
       range(begin, end) {
-        if (end <= this.size) post({ pdfjsLoadAction: 'range', begin, chunk: this.all().slice(begin, end) });
-        else this.waiting.push([begin, end]);
+        if (end <= this.size || this.done) { post({ pdfjsLoadAction: 'range', begin, chunk: this.slice(begin, end) }); return; }
+        const part = { begin, end };
+        this.waiting.push(part);
+        if (info?.ranges && end - this.size > NEAR) fetchPart(part);
+      },
+      // parts asked for that the download has reached by now
+      serve() {
+        const ready = this.waiting.filter(p => this.done || p.end <= this.size);
+        if (!ready.length) return;
+        this.waiting = this.waiting.filter(p => !ready.includes(p));
+        for (const p of ready) this.range(p.begin, p.end);
       },
     };
+    const NEAR = 256 * 1024;   // the download gets there about as soon as a request would
+
+    // Asked of the server, as the browser's own viewer does. Any other answer
+    // than exactly this part of the same file, and the part waits for the download.
+    async function fetchPart(part) {
+      try {
+        const r = await fetch(info.url, { credentials: 'include', cache: 'no-store', headers: { Range: `bytes=${part.begin}-${part.end - 1}` } });
+        const same = r.status === 206 && r.headers.get('content-range')?.trim() === `bytes ${part.begin}-${part.end - 1}/${info.length}`
+          && (!info.etag || r.headers.get('etag') === info.etag);
+        if (!same) { info.ranges = false; r.body?.cancel(); return; }
+        const chunk = new Uint8Array(await r.arrayBuffer());
+        const n = bytes.waiting.indexOf(part);
+        if (n < 0 || chunk.byteLength !== part.end - part.begin) return;   // the download was faster
+        bytes.waiting.splice(n, 1);
+        post({ pdfjsLoadAction: 'range', begin: part.begin, chunk });
+      } catch { info.ranges = false; }
+    }
+
     let resolveDone;
     bytes.whenDone = new Promise(r => { resolveDone = r; });
     let started = false, viewerWaiting = false, info = null;
@@ -159,6 +199,7 @@
       if (msg.type === 'chunk') {
         bytes.chunks.push(msg.chunk); bytes.size += msg.chunk.byteLength;
         if (started) post({ pdfjsLoadAction: 'progressiveRead', loaded: msg.loaded, total: msg.total, chunk: cloneForPage(msg.chunk) });
+        bytes.serve();
         return;
       }
       if (msg.type === 'error') bytes.failed = true;
@@ -170,7 +211,7 @@
       resolveDone();
       if (started) post({ pdfjsLoadAction: 'progressiveDone' });
       else if (viewerWaiting) startLoading();
-      for (const [b, e] of bytes.waiting.splice(0)) bytes.range(b, e);
+      bytes.serve();
     }
 
     function startLoading() {
